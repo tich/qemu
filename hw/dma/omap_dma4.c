@@ -9,15 +9,17 @@
  * target -- BeagleBoard -- never exercised real DMA transfers), so it's
  * a from-scratch implementation rather than a port.
  *
- * Transfer model: this models "block/packet sync" peripheral transfers
- * -- the real mode OMAP3's MMC/SD and similar FIFO-backed peripherals
- * use -- where one DRQ (sync event) pulse transfers one whole frame
- * (CEN elements) rather than a single element. That matches how
- * hw/sd/omap3_mmc.c actually signals its DMA request lines (once per
- * block becoming available in its FIFO, not once per word), which is
- * the only real DMA consumer wired up in this port. A channel with
- * SYNC==0 (no peripheral sync) instead runs its entire transfer
- * immediately when enabled, matching auto/software-triggered transfers.
+ * Transfer model: a DRQ (sync event) pulse normally transfers one whole
+ * frame (CEN elements) -- matching how hw/sd/omap3_mmc.c signals its DMA
+ * request lines once per block becoming available in its FIFO, the only
+ * real DMA consumer wired up in this port. But when the channel is
+ * configured for real packet synchronization (CCR[5] FS && CCR[18] BS,
+ * TRM 9.4.13), CEN is instead the *total* frame size and each DRQ pulse
+ * only moves one packet (CSFI or CDFI elements); see the comment on
+ * omap3_sdma_run_frame() for why this distinction is load-bearing, not
+ * cosmetic. A channel with SYNC==0 (no peripheral sync) instead runs its
+ * entire transfer immediately when enabled, matching auto/software-
+ * triggered transfers.
  *
  * Addressing modes (SRC_AMODE/DST_AMODE): constant (no increment),
  * post-increment (address advances by the element size each element),
@@ -83,6 +85,15 @@
                                            * omap-dma driver convention of
                                            * bit 23 being the extension was
                                            * wrong for this CCR layout. */
+#define CCR_FS              (1 << 5)      /* frame sync; FS=1 && BS=1 ==
+                                           * packet synchronization mode
+                                           * (TRM 9.4.13): CEN is the total
+                                           * frame size, but each DRQ pulse
+                                           * only moves one *packet*
+                                           * (CSFI or CDFI elements, per
+                                           * SEL_SRC_DST_SYNC), not the
+                                           * whole frame. */
+#define CCR_BS              (1 << 18)
 #define CCR_SEL_SRC_DST_SYNC (1 << 24)
 #define CCR_SRC_AMODE_SHIFT 12
 #define CCR_SRC_AMODE_MASK  0x3
@@ -118,6 +129,13 @@ typedef struct Omap3SDMAChannel {
     uint32_t cur_ssa;
     uint32_t cur_dsa;
     uint32_t frames_left;
+    uint32_t elements_done;  /* elements moved so far in the current
+                              * frame, in packet sync mode; a frame is
+                              * split across multiple DRQ pulses there. */
+    bool servicing;          /* see omap3_sdma_run_frame()'s header
+                              * comment: guards against the synchronous
+                              * re-entrant DRQ pulse a packet's last
+                              * element can itself trigger. */
 } Omap3SDMAChannel;
 
 typedef struct Omap3SDMAState {
@@ -264,31 +282,94 @@ static void omap3_sdma_elem_write(Omap3SDMAState *s, hwaddr addr,
     }
 }
 
+/*
+ * Transfer the elements due for one DRQ pulse on channel num.
+ *
+ * Normally that's the whole frame (CEN elements): see the file header's
+ * "block/packet sync" note. But when CCR[5] FS and CCR[18] BS are both
+ * set, the channel is in real packet synchronization mode (TRM 9.4.13):
+ * CEN is the *total* frame size, and each DRQ pulse only moves one
+ * packet of CSFI or CDFI elements (picked by SEL_SRC_DST_SYNC), with
+ * the frame completing only once enough pulses have delivered CEN
+ * elements in total. Treating every pulse as "whole frame" was a real
+ * bug: MLO configures the big QNX001 copy as one CEN=818176-element
+ * frame (the entire file) in packet sync mode with a 128-element
+ * packet size, so running the whole frame per pulse processed 6392x
+ * too much per call.
+ *
+ * Honoring the real packet size alone isn't enough, though:
+ * hw/sd/omap3_mmc.c's omap3_mmc_fifolevel_update() raises its DMA
+ * request line synchronously, from inside omap3_mmc_fifo_read(), which
+ * is called from inside this function's own per-element loop below. So
+ * draining the last element of one packet refills the FIFO for the
+ * next block and re-raises the DRQ line *before this call returns* --
+ * re-entering the DRQ handler, and this function, from inside itself.
+ * Structured as "process one packet, then return", that reentry
+ * recurses one call-stack level deeper per packet (confirmed via
+ * sampling the live process: 6392 identical recursive frames for the
+ * full file) instead of ever unwinding normally. The `servicing` guard
+ * turns the nested, reentrant call into a no-op, and the do/while loop
+ * below picks up the next packet itself, in this same stack frame,
+ * instead of relying on the (still fully real, not bypassed) DRQ raise
+ * to drive each successive packet.
+ */
 static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
 {
     Omap3SDMAChannel *c = &s->ch[num];
     unsigned elem_size = omap3_sdma_elem_size(c);
     int src_amode = (c->ccr >> CCR_SRC_AMODE_SHIFT) & CCR_SRC_AMODE_MASK;
     int dst_amode = (c->ccr >> CCR_DST_AMODE_SHIFT) & CCR_DST_AMODE_MASK;
-    uint32_t elements = c->cen ? c->cen : 1;
-    uint32_t i;
+    uint32_t total_elements = c->cen ? c->cen : 1;
+    bool packet_mode = (c->ccr & CCR_FS) && (c->ccr & CCR_BS);
+    uint32_t packet_size = total_elements;
 
-    for (i = 0; i < elements; i++) {
-        uint8_t buf[4] = {0};
+    if (c->servicing) {
+        return;
+    }
+    c->servicing = true;
 
-        omap3_sdma_elem_read(s, c->cur_ssa, buf, elem_size);
-        omap3_sdma_elem_write(s, c->cur_dsa, buf, elem_size);
-
-        c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, elem_size,
-                                          (int16_t)c->csei, false, 0);
-        c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, elem_size,
-                                          (int16_t)c->cdei, false, 0);
+    if (packet_mode) {
+        packet_size = (c->ccr & CCR_SEL_SRC_DST_SYNC)
+                      ? (c->csfi & 0xffff) : (c->cdfi & 0xffff);
+        if (packet_size == 0) {
+            packet_size = total_elements;
+        }
     }
 
-    c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, 0, 0,
-                                      true, (int16_t)c->csfi);
-    c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, 0, 0,
-                                      true, (int16_t)c->cdfi);
+    do {
+        uint32_t elements = packet_mode
+            ? MIN(packet_size, total_elements - c->elements_done)
+            : total_elements;
+        uint32_t i;
+
+        for (i = 0; i < elements; i++) {
+            uint8_t buf[4] = {0};
+
+            omap3_sdma_elem_read(s, c->cur_ssa, buf, elem_size);
+            omap3_sdma_elem_write(s, c->cur_dsa, buf, elem_size);
+
+            c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, elem_size,
+                                              (int16_t)c->csei, false, 0);
+            c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, elem_size,
+                                              (int16_t)c->cdei, false, 0);
+        }
+
+        if (packet_mode) {
+            c->elements_done += elements;
+            if (c->elements_done < total_elements) {
+                continue;
+            }
+            c->elements_done = 0;
+        } else {
+            /* CSFI/CDFI mean "frame index step" only outside packet
+             * mode; in packet mode they're the packet size above. */
+            c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, 0, 0,
+                                              true, (int16_t)c->csfi);
+            c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, 0, 0,
+                                              true, (int16_t)c->cdfi);
+        }
+        break;
+    } while (true);
 
     if (c->frames_left > 0) {
         c->frames_left--;
@@ -302,6 +383,8 @@ static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
             omap3_sdma_update_irq(s, 0);
         }
     }
+
+    c->servicing = false;
 }
 
 static void omap3_sdma_channel_start(Omap3SDMAState *s, int num)
@@ -311,6 +394,7 @@ static void omap3_sdma_channel_start(Omap3SDMAState *s, int num)
     c->cur_ssa = c->cssa;
     c->cur_dsa = c->cdsa;
     c->frames_left = c->cfn ? c->cfn : 1;
+    c->elements_done = 0;
     c->csr = 0;
 
     if (omap3_sdma_channel_sync(c) == 0) {
