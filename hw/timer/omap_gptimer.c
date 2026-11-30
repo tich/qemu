@@ -23,6 +23,20 @@
 #include "qemu/timer.h"
 #include "hw/arm/omap.h"
 
+/*
+ * TEST-ONLY diagnostic knob, not a real hardware behavior: divides
+ * every GP timer's effective counting rate by this factor, so real
+ * host wall-clock time elapses slower from the guest's own clock's
+ * point of view. Added to test whether this board's slow (TCG,
+ * non-accelerated on this host -- HVF doesn't support AArch32 guests)
+ * emulation can be given more real wall-clock time to finish slow
+ * I/O paths before the real firmware's own hardcoded real-time
+ * budgets (e.g. a 2-second "waitfor /dev/hd0" in the boot buildfile)
+ * expire. 1 = no change (real hardware timing). Never leave this
+ * other than 1 outside of this specific diagnostic.
+ */
+#define CCR_TIMER_SLOWDOWN 1
+
 /* GP timers */
 struct omap_gp_timer_s {
     MemoryRegion iomem;
@@ -105,8 +119,12 @@ static inline uint32_t omap_gp_timer_read(struct omap_gp_timer_s *timer)
     uint64_t distance;
 
     if (timer->st && timer->rate) {
+        uint64_t eff_rate = timer->rate / CCR_TIMER_SLOWDOWN;
+        if (!eff_rate) {
+            eff_rate = 1;
+        }
         distance = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - timer->time;
-        distance = muldiv64(distance, timer->rate, timer->ticks_per_sec);
+        distance = muldiv64(distance, eff_rate, timer->ticks_per_sec);
 
         if (distance >= 0xffffffff - timer->val)
             return 0xffffffff;
@@ -129,13 +147,17 @@ static inline void omap_gp_timer_update(struct omap_gp_timer_s *timer)
     int64_t expires, matches;
 
     if (timer->st && timer->rate) {
+        uint64_t eff_rate = timer->rate / CCR_TIMER_SLOWDOWN;
+        if (!eff_rate) {
+            eff_rate = 1;
+        }
         expires = muldiv64(0x100000000ll - timer->val,
-                        timer->ticks_per_sec, timer->rate);
+                        timer->ticks_per_sec, eff_rate);
         timer_mod(timer->timer, timer->time + expires);
 
         if (timer->ce && timer->match_val >= timer->val) {
             matches = muldiv64(timer->ticks_per_sec,
-                               timer->match_val - timer->val, timer->rate);
+                               timer->match_val - timer->val, eff_rate);
             timer_mod(timer->match, timer->time + matches);
         } else
             timer_del(timer->match);

@@ -26,9 +26,17 @@ struct omap_synctimer_s {
     uint16_t readh;
 };
 
+/*
+ * TEST-ONLY diagnostic knob -- see the matching one and its comment in
+ * hw/timer/omap_gptimer.c. Keep both in sync when experimenting; leave
+ * both at 1 otherwise.
+ */
+#define CCR_TIMER_SLOWDOWN 1
+
 /* 32-kHz Sync Timer of the OMAP2 */
 static uint32_t omap_synctimer_read(struct omap_synctimer_s *s) {
-    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 0x8000,
+    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                    0x8000 / CCR_TIMER_SLOWDOWN,
                     NANOSECONDS_PER_SECOND);
 }
 
