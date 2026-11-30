@@ -141,6 +141,12 @@ config OMAP
     select SD
     select SERIAL_MM
 
+config CCR
+    bool
+    default y
+    depends on TCG && ARM
+    select OMAP
+
 config REALVIEW
     bool
     default y

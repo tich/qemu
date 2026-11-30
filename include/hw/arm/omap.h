@@ -317,6 +317,20 @@ void omap_mmc_set_clk(DeviceState *dev, omap_clk clk);
 I2CBus *omap_i2c_bus(DeviceState *omap_i2c);
 
 struct omap_mpu_state_s {
+    enum omap_mpu_model {
+        omap310,
+        omap1510,
+        omap1610,
+        omap1710,
+        omap2410,
+        omap2420,
+        omap2422,
+        omap2423,
+        omap2430,
+        omap3430,
+        omap3630,
+    } mpu_model;
+
     ARMCPU *cpu;
 
     qemu_irq *drq;
@@ -328,6 +342,7 @@ struct omap_mpu_state_s {
     MemoryRegion id_iomem;
     MemoryRegion id_iomem_e18;
     MemoryRegion id_iomem_ed4;
+    MemoryRegion id_iomem_e20;
     MemoryRegion mpui_iomem;
     MemoryRegion tcmi_iomem;
     MemoryRegion clkm_iomem;
@@ -335,6 +350,8 @@ struct omap_mpu_state_s {
     MemoryRegion mpui_io_iomem;
     MemoryRegion tap_iomem;
     MemoryRegion imif_ram;
+    MemoryRegion emiff_ram;
+    MemoryRegion sdram;
     MemoryRegion sram;
 
     struct omap_dma_port_if_s {
@@ -346,11 +363,11 @@ struct omap_mpu_state_s {
                         hwaddr addr);
     } port[__omap_dma_port_last];
 
-    uint64_t sdram_size;
+    unsigned long sdram_size;
     unsigned long sram_size;
 
     /* MPUI-TIPB peripherals */
-    struct omap_uart_s *uart[3];
+    DeviceState *uart[4];
 
     DeviceState *gpio;
 
@@ -360,7 +377,7 @@ struct omap_mpu_state_s {
     /* MPU public TIPB peripherals */
     struct omap_32khz_timer_s *os_timer;
 
-    DeviceState *mmc;
+    struct omap_mmc_s *mmc;
 
     struct omap_mpuio_s *mpuio;
 
@@ -368,7 +385,7 @@ struct omap_mpu_state_s {
 
     struct omap_pwl_s *pwl;
     struct omap_pwt_s *pwt;
-    DeviceState *i2c[2];
+    DeviceState *i2c[3];
 
     struct omap_rtc_s *rtc;
 
@@ -423,6 +440,38 @@ struct omap_mpu_state_s {
         uint16_t dsp_idlect2;
         uint16_t dsp_rstct2;
     } clkm;
+
+    /* OMAP2-only peripherals */
+    struct omap_l4_s *l4;
+
+    struct omap_gp_timer_s *gptimer[12];
+    struct omap_synctimer_s *synctimer;
+
+    struct omap_prcm_s *prcm;
+    struct omap_sdrc_s *sdrc;
+    struct omap_gpmc_s *gpmc;
+    struct omap_sysctl_s *sysc;
+
+    DeviceState *mcspi;
+
+    DeviceState *dss;
+
+    struct omap_eac_s *eac;
+    MemoryRegion bootrom;
+    int bootrom_initialized;
+
+    /* OMAP3-only */
+    struct omap3_prm_s *omap3_prm;
+    struct omap3_cm_s *omap3_cm;
+    struct omap3_wdt_s *omap3_mpu_wdt;
+    struct omap3_l3_s *omap3_l3;
+    struct omap3_scm_s *omap3_scm;
+    struct omap3_sms_s *omap3_sms;
+    DeviceState *omap3_mmc[3];
+    DeviceState *omap3_usb_otg;
+    DeviceState *omap3_usb_host;
+    DeviceState *omap3_usb_ohci;
+    ram_addr_t bootrom_base;
 };
 
 /* omap1.c */
@@ -438,5 +487,104 @@ struct omap_mpu_state_s *omap310_mpu_init(MemoryRegion *sdram,
                       __func__, paddr)
 
 #define OMAP_MPUI_REG_MASK     0x000007ff
+
+/*
+ * OMAP3-specific declarations, ported from qemu-linaro 2014.01 for
+ * GM "CCR" MyLink board support (see hw/arm/ccr.c, hw/arm/omap3.c,
+ * hw/misc/omap3_boot.c, hw/sd/omap3_mmc.c).
+ */
+struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
+                                        int model,
+                                        unsigned long sdram_size,
+                                        Chardev *chr_uart1,
+                                        Chardev *chr_uart2,
+                                        Chardev *chr_uart3,
+                                        Chardev *chr_uart4);
+
+void omap3_mmc_attach(DeviceState *dev, BlockBackend *blk,
+                      int is_spi, int is_mmc);
+
+void omap3_boot_rom_init(struct omap_mpu_state_s *s);
+void omap3_boot_rom_emu(struct omap_mpu_state_s *s);
+
+/* OMAP2 l4 Interconnect */
+struct omap_l4_s;
+struct omap_l4_region_s;
+typedef enum {
+    L4TYPE_GENERIC = 0, /* not mapped by default, must be mapped separately */
+    L4TYPE_IA,          /* initiator agent */
+    L4TYPE_TA,          /* target agent */
+    L4TYPE_LA,          /* link register agent */
+    L4TYPE_AP           /* address protection */
+} omap3_l4_region_type_t;
+struct omap2_l4_agent_info_s {
+    int ta;
+    int region;
+    int regions;
+    int ta_region;
+};
+struct omap3_l4_agent_info_s {
+    int agent_id;
+    int first_region_id;
+    int region_count;
+};
+struct omap_target_agent_s {
+    MemoryRegion iomem;
+    struct omap_l4_s *bus;
+    int regions;
+    const struct omap_l4_region_s *start;
+    hwaddr base;
+    uint32_t component;
+    uint32_t control;
+    uint32_t control_h; /* OMAP3 only */
+    uint32_t status;
+};
+struct omap_l4_region_s {
+    hwaddr offset;
+    size_t size;
+    int access; /* omap3_l4_region_type_t for OMAP3 */
+};
+struct omap_l4_s *omap_l4_init(MemoryRegion *address_space,
+                               hwaddr base, int ta_num,
+                               int region_count);
+struct omap_target_agent_s *omap2_l4ta_init(
+    struct omap_l4_s *bus,
+    const struct omap_l4_region_s *regions,
+    const struct omap2_l4_agent_info_s *agents,
+    int cs);
+struct omap_target_agent_s *omap3_l4ta_init(
+    struct omap_l4_s *bus,
+    const struct omap_l4_region_s *regions,
+    const struct omap3_l4_agent_info_s *agents,
+    int cs);
+hwaddr omap_l4_attach(struct omap_target_agent_s *ta,
+                                         int region, MemoryRegion *mr);
+hwaddr omap_l4_region_base(struct omap_target_agent_s *ta,
+                                       int region);
+hwaddr omap_l4_region_size(struct omap_target_agent_s *ta,
+                                       int region);
+
+/* OMAP2 SDRAM controller */
+struct omap_sdrc_s;
+struct omap_sdrc_s *omap_sdrc_init(MemoryRegion *sysmem,
+                                   hwaddr base);
+void omap_sdrc_reset(struct omap_sdrc_s *s);
+
+/* OMAP2 general purpose memory controller */
+struct omap_gpmc_s;
+struct omap_gpmc_s *omap_gpmc_init(struct omap_mpu_state_s *mpu,
+                                   hwaddr base,
+                                   qemu_irq irq, qemu_irq drq);
+void omap_gpmc_reset(struct omap_gpmc_s *s);
+void omap_gpmc_attach(struct omap_gpmc_s *s, int cs, MemoryRegion *iomem);
+void omap_gpmc_attach_nand(struct omap_gpmc_s *s, int cs, DeviceState *nand);
+uint32_t omap_badwidth_read8(void *opaque, hwaddr addr);
+void omap_badwidth_write8(void *opaque, hwaddr addr,
+                uint32_t value);
+uint32_t omap_badwidth_read16(void *opaque, hwaddr addr);
+void omap_badwidth_write16(void *opaque, hwaddr addr,
+                uint32_t value);
+uint32_t omap_badwidth_read32(void *opaque, hwaddr addr);
+void omap_badwidth_write32(void *opaque, hwaddr addr,
 
 #endif
