@@ -24,22 +24,99 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
-#include "audio/audio.h"
 #include "block/block.h"
 #include "system/system.h"
 #include "chardev/char-fe.h"
 #include "hw/core/hw-error.h"
 #include "cpu.h"
 #include "hw/arm/omap.h"
-#include "hw/arm/soc_dma.h"
+#include "hw/dma/soc_dma.h"
 #include "hw/block/flash.h"
-#include "hw/sysbus.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/arm/boot.h"
+#include "system/runstate.h"
+#include "system/reset.h"
+#include "system/address-spaces.h"
+#include "target/arm/cpu.h"
 
 //#define OMAP3_DEBUG
 //#define OMAP3_DEBUG_SCM
 //#define OMAP3_DEBUG_CM
 //#define OMAP3_DEBUG_PRM
 //#define OMAP3_DEBUG_SMS
+
+/*
+ * Generic bad-register-width trap helpers, carried over from omap1.c
+ * (2014 qemu-linaro source): modern upstream omap1.c no longer uses
+ * these (it dispatches on access size directly in each device's own
+ * MemoryRegionOps), but several ported OMAP3 peripheral files
+ * (omap_l4.c, omap_tap.c, this file, etc.) still call them, so they're
+ * kept here as the one shared definition linked into the binary.
+ */
+uint32_t omap_badwidth_read8(void *opaque, hwaddr addr)
+{
+    uint8_t ret;
+
+    OMAP_8B_REG(addr);
+    address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, &ret, 1);
+    return ret;
+}
+
+void omap_badwidth_write8(void *opaque, hwaddr addr, uint32_t value)
+{
+    uint8_t val8 = value;
+
+    OMAP_8B_REG(addr);
+    address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, &val8, 1);
+}
+
+uint32_t omap_badwidth_read16(void *opaque, hwaddr addr)
+{
+    uint16_t ret;
+
+    OMAP_16B_REG(addr);
+    address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, &ret, 2);
+    return ret;
+}
+
+void omap_badwidth_write16(void *opaque, hwaddr addr, uint32_t value)
+{
+    uint16_t val16 = value;
+
+    OMAP_16B_REG(addr);
+    address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, &val16, 2);
+}
+
+uint32_t omap_badwidth_read32(void *opaque, hwaddr addr)
+{
+    uint32_t ret;
+
+    OMAP_32B_REG(addr);
+    address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, &ret, 4);
+    return ret;
+}
+
+void omap_badwidth_write32(void *opaque, hwaddr addr, uint32_t value)
+{
+    OMAP_32B_REG(addr);
+    address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, &value, 4);
+}
+
+/*
+ * SDMA (system DMA) controller: not wired up in this port (see the
+ * s->drq comment in omap3_mpu_init() -- no peripheral in this tree
+ * drives a DMA request line), so this is a stub that satisfies the
+ * linker without emulating an actual DMA engine.
+ */
+struct soc_dma_s *omap3_dma4_init(struct omap_target_agent_s *ta,
+                                  struct omap_mpu_state_s *mpu,
+                                  qemu_irq *irqs, int chans,
+                                  omap_clk iclk, omap_clk fclk)
+{
+    return soc_dma_init(chans);
+}
 
 #ifdef OMAP3_DEBUG
 #define TRACE(fmt, ...) fprintf(stderr, "%s " fmt "\n", __FUNCTION__, ##__VA_ARGS__)
@@ -216,13 +293,30 @@ static void *omap3_l3ia_init(hwaddr base)
     return s;
 }
 
-static CPUReadMemoryFunc *omap3_l3ia_readfn[] = {
+
+/*
+ * These three read/write function-pointer arrays (one pair each for
+ * the L3 initiator agent, target agent, and protection module regions
+ * below) are a hand-rolled width-dispatch table, not a real
+ * MemoryRegionOps registration -- see the single outer L3 MemoryRegion
+ * callback (omap3_l3_read/write) that indexes into them by access
+ * size. CPUReadMemoryFunc/CPUWriteMemoryFunc (the types this was
+ * originally written against) no longer exist in modern QEMU; these
+ * local typedefs match the real signatures of the functions actually
+ * stored in these arrays (omap_badwidth_read/write and the omap3_l3*
+ * handlers below), so no change to the dispatch logic itself is
+ * needed.
+ */
+typedef uint32_t (*OMAP3L3ReadFn)(void *opaque, hwaddr addr);
+typedef void (*OMAP3L3WriteFn)(void *opaque, hwaddr addr, uint32_t value);
+
+static OMAP3L3ReadFn omap3_l3ia_readfn[] = {
     omap_badwidth_read32,
     omap_badwidth_read32,
     omap3_l3ia_read,
 };
 
-static CPUWriteMemoryFunc *omap3_l3ia_writefn[] = {
+static OMAP3L3WriteFn omap3_l3ia_writefn[] = {
     omap_badwidth_write32,
     omap_badwidth_write32,
     omap3_l3ia_write,
@@ -323,13 +417,13 @@ static void *omap3_l3ta_init(hwaddr base)
     return s;
 }
 
-static CPUReadMemoryFunc *omap3_l3ta_readfn[] = {
+static OMAP3L3ReadFn omap3_l3ta_readfn[] = {
     omap_badwidth_read32,
     omap_badwidth_read32,
     omap3_l3ta_read,
 };
 
-static CPUWriteMemoryFunc *omap3_l3ta_writefn[] = {
+static OMAP3L3WriteFn omap3_l3ta_writefn[] = {
     omap_badwidth_write32,
     omap_badwidth_write32,
     omap3_l3ta_write,
@@ -583,13 +677,13 @@ static void *omap3_l3pm_init(hwaddr base)
     return s;
 }
 
-static CPUReadMemoryFunc *omap3_l3pm_readfn[] = {
+static OMAP3L3ReadFn omap3_l3pm_readfn[] = {
     omap3_l3pm_read8,
     omap3_l3pm_read16,
     omap3_l3pm_read32,
 };
 
-static CPUWriteMemoryFunc *omap3_l3pm_writefn[] = {
+static OMAP3L3WriteFn omap3_l3pm_writefn[] = {
     omap3_l3pm_write8,
     omap3_l3pm_write16,
     omap3_l3pm_write32,
@@ -1157,7 +1251,7 @@ typedef enum {
     L4A_COUNT
 } omap3_l4_agent_info_id_t;
 
-static const struct omap3_l4_agent_info_s omap3_l4_agent_info[L4A_COUNT] = {
+static const struct omap_l4_agent_info_s omap3_l4_agent_info[L4A_COUNT] = {
     /* L4-Core Agents */
     {L4A_DSS,        L4ID_DSI,       6},
     /* TODO: Camera */
@@ -1223,7 +1317,7 @@ static const struct omap3_l4_agent_info_s omap3_l4_agent_info[L4A_COUNT] = {
 };
 
 #define omap3_l4ta_init(bus, cs) \
-    omap3_l4ta_init(bus, omap3_l4_region, omap3_l4_agent_info, cs)
+    omap_l4ta_get(bus, omap3_l4_region, omap3_l4_agent_info, cs)
 
 /* common PRM domain registers */
 struct omap3_prm_domain_s {
@@ -1797,7 +1891,7 @@ static void omap3_prm_write(void *opaque, hwaddr addr,
         case 0x1250:
             s->gr.prm_rstctrl = 0;
             if (value & 0x06) { /* RST_DPLL3 | RST_GS */
-                qemu_system_reset_request();
+                qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
             }
             break;
         case 0x1254: s->gr.prm_rsttimer = value & 0x1fff; break;
@@ -1911,19 +2005,27 @@ static void omap3_prm_write(void *opaque, hwaddr addr,
     }
 }
 
+static uint64_t omap3_prm_ops_read_wrap(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (size) {
+    case 1: return omap_badwidth_read32(opaque, addr);
+    case 2: return omap_badwidth_read32(opaque, addr);
+    default: return omap3_prm_read(opaque, addr);
+    }
+}
+
+static void omap3_prm_ops_write_wrap(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    switch (size) {
+    case 1: omap_badwidth_write32(opaque, addr, value); break;
+    case 2: omap_badwidth_write32(opaque, addr, value); break;
+    default: omap3_prm_write(opaque, addr, value); break;
+    }
+}
+
 static const MemoryRegionOps omap3_prm_ops = {
-    .old_mmio = {
-        .read = {
-            omap_badwidth_read32,
-            omap_badwidth_read32,
-            omap3_prm_read,
-        },
-        .write = {
-            omap_badwidth_write32,
-            omap_badwidth_write32,
-            omap3_prm_write,
-        },
-    },
+    .read = omap3_prm_ops_read_wrap,
+    .write = omap3_prm_ops_write_wrap,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
@@ -3021,19 +3123,27 @@ static void omap3_cm_write(void *opaque,
     }
 }
 
+static uint64_t omap3_cm_ops_read_wrap(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (size) {
+    case 1: return omap_badwidth_read32(opaque, addr);
+    case 2: return omap_badwidth_read32(opaque, addr);
+    default: return omap3_cm_read(opaque, addr);
+    }
+}
+
+static void omap3_cm_ops_write_wrap(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    switch (size) {
+    case 1: omap_badwidth_write32(opaque, addr, value); break;
+    case 2: omap_badwidth_write32(opaque, addr, value); break;
+    default: omap3_cm_write(opaque, addr, value); break;
+    }
+}
+
 static const MemoryRegionOps omap3_cm_ops = {
-    .old_mmio = {
-        .read = {
-            omap_badwidth_read32,
-            omap_badwidth_read32,
-            omap3_cm_read,
-        },
-        .write = {
-            omap_badwidth_write32,
-            omap_badwidth_write32,
-            omap3_cm_write,
-        },
-    },
+    .read = omap3_cm_ops_read_wrap,
+    .write = omap3_cm_ops_write_wrap,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
@@ -3100,7 +3210,7 @@ static inline void omap3_wdt_timer_update(struct omap3_wdt_s *wdt_timer)
     int64_t expires;
     if (wdt_timer->active) {
         expires = muldiv64(0xffffffffll - wdt_timer->wcrr,
-                           get_ticks_per_sec(), wdt_timer->rate);
+                           NANOSECONDS_PER_SECOND, wdt_timer->rate);
         timer_mod(wdt_timer->timer, wdt_timer->time + expires);
     } else {
         timer_del(wdt_timer->timer);
@@ -3118,7 +3228,7 @@ static inline uint32_t omap3_wdt_timer_read(struct omap3_wdt_s *timer)
 
     if (timer->active) {
         distance = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - timer->time;
-        distance = muldiv64(distance, timer->rate, get_ticks_per_sec());
+        distance = muldiv64(distance, timer->rate, NANOSECONDS_PER_SECOND);
 
         if (distance >= 0xffffffff - timer->wcrr) {
             return 0xffffffff;
@@ -3308,19 +3418,27 @@ static void omap3_mpu_wdt_write32(void *opaque, hwaddr addr,
     omap3_wdt_write32(opaque, addr, value, OMAP3_MPU_WDT);
 }
 
+static uint64_t omap3_mpu_wdt_ops_read_wrap(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (size) {
+    case 1: return omap_badwidth_read32(opaque, addr);
+    case 2: return omap3_mpu_wdt_read16(opaque, addr);
+    default: return omap3_mpu_wdt_read32(opaque, addr);
+    }
+}
+
+static void omap3_mpu_wdt_ops_write_wrap(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    switch (size) {
+    case 1: omap_badwidth_write32(opaque, addr, value); break;
+    case 2: omap3_mpu_wdt_write16(opaque, addr, value); break;
+    default: omap3_mpu_wdt_write32(opaque, addr, value); break;
+    }
+}
+
 static const MemoryRegionOps omap3_mpu_wdt_ops = {
-    .old_mmio = {
-        .read = {
-            omap_badwidth_read32,
-            omap3_mpu_wdt_read16,
-            omap3_mpu_wdt_read32,
-        },
-        .write = {
-            omap_badwidth_write32,
-            omap3_mpu_wdt_write16,
-            omap3_mpu_wdt_write32,
-        },
-    },
+    .read = omap3_mpu_wdt_ops_read_wrap,
+    .write = omap3_mpu_wdt_ops_write_wrap,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
@@ -3368,12 +3486,12 @@ struct omap3_scm_s {
     struct omap_mpu_state_s *mpu;
     MemoryRegion iomem;
 
-	uint8 interface[48];     /*0x4800 2000*/
-	uint8 padconfs[576];     /*0x4800 2030*/
-	uint32 general[228];     /*0x4800 2270*/
-	uint8 mem_wkup[1024];    /*0x4800 2600*/
-	uint8 padconfs_wkup[96]; /*0x4800 2a00*/
-	uint32 general_wkup[8];  /*0x4800 2a60*/
+	uint8_t interface[48];     /*0x4800 2000*/
+	uint8_t padconfs[576];     /*0x4800 2030*/
+	uint32_t general[228];     /*0x4800 2270*/
+	uint8_t mem_wkup[1024];    /*0x4800 2600*/
+	uint8_t padconfs_wkup[96]; /*0x4800 2a00*/
+	uint32_t general_wkup[8];  /*0x4800 2a60*/
 };
 
 #define PADCONFS_VALUE(wakeup0,wakeup1,offmode0,offmode1, \
@@ -3386,8 +3504,8 @@ struct omap3_scm_s {
 
 static void omap3_scm_reset(struct omap3_scm_s *s)
 {
-    uint32 *padconfs;
-    padconfs = (uint32 *)(s->padconfs);
+    uint32_t *padconfs;
+    padconfs = (uint32_t *)(s->padconfs);
     PADCONFS_VALUE(0,0,0,0,1,1,0,0,0,0,0x0);
     PADCONFS_VALUE(0,0,0,0,1,1,0,0,0,0,0x4);
     PADCONFS_VALUE(0,0,0,0,1,1,0,0,0,0,0x8);
@@ -3531,7 +3649,7 @@ static void omap3_scm_reset(struct omap3_scm_s *s)
     PADCONFS_VALUE(0,0,0,0,1,1,3,3,7,7,0x230);
     PADCONFS_VALUE(0,0,0,0,1,1,3,3,7,7,0x234);
 
-	padconfs = (uint32 *)(s->general);
+	padconfs = (uint32_t *)(s->general);
     memset(s->general, 0, sizeof(s->general));
 	s->general[0x01] = 0x4000000;  /* CONTROL_DEVCONF_0 */
 	s->general[0x1c] = 0x1;        /* 0x480022e0?? */
@@ -3572,7 +3690,7 @@ static void omap3_scm_reset(struct omap3_scm_s *s)
     PADCONFS_VALUE(0,0,0,0,1,1,1,1,4,4,0x384); /* PADCONF_ETK_D12 */
     PADCONFS_VALUE(0,0,0,0,1,1,1,1,4,4,0x388); /* PADCONF_ETK_D14 */
 
-	padconfs = (uint32 *)(s->padconfs_wkup);
+	padconfs = (uint32_t *)(s->padconfs_wkup);
 	PADCONFS_VALUE(0,0,0,0,1,1,3,3,0,0,0x0);
 	PADCONFS_VALUE(0,0,0,0,1,1,0,0,0,0,0x4);
 	PADCONFS_VALUE(0,0,0,0,1,1,3,0,0,0,0x8);
@@ -3659,19 +3777,27 @@ static void omap3_scm_write32(void *opaque, hwaddr addr,
     omap3_scm_write8(opaque, addr + 3, (value >> 24) & 0xff);
 }
 
+static uint64_t omap3_scm_ops_read_wrap(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (size) {
+    case 1: return omap3_scm_read8(opaque, addr);
+    case 2: return omap3_scm_read16(opaque, addr);
+    default: return omap3_scm_read32(opaque, addr);
+    }
+}
+
+static void omap3_scm_ops_write_wrap(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    switch (size) {
+    case 1: omap3_scm_write8(opaque, addr, value); break;
+    case 2: omap3_scm_write16(opaque, addr, value); break;
+    default: omap3_scm_write32(opaque, addr, value); break;
+    }
+}
+
 static const MemoryRegionOps omap3_scm_ops = {
-    .old_mmio = {
-        .read = {
-            omap3_scm_read8,
-            omap3_scm_read16,
-            omap3_scm_read32,
-        },
-        .write = {
-            omap3_scm_write8,
-            omap3_scm_write16,
-            omap3_scm_write32,
-        },
-    },
+    .read = omap3_scm_ops_read_wrap,
+    .write = omap3_scm_ops_write_wrap,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
@@ -3697,25 +3823,25 @@ struct omap3_sms_s
     struct omap_mpu_state_s *mpu;
     MemoryRegion iomem;
 
-    uint32 sms_sysconfig;
-    uint32 sms_sysstatus;
-    uint32 sms_rg_att[8];
-    uint32 sms_rg_rdperm[8];
-    uint32 sms_rg_wrperm[8];
-    uint32 sms_rg_start[7];
-    uint32 sms_rg_end[7];
-    uint32 sms_security_control;
-    uint32 sms_class_arbiter0;
-    uint32 sms_class_arbiter1;
-    uint32 sms_class_arbiter2;
-    uint32 sms_interclass_arbiter;
-    uint32 sms_class_rotation[3];
-    uint32 sms_err_addr;
-    uint32 sms_err_type;
-    uint32 sms_pow_ctrl;
-    uint32 sms_rot_control[12];
-    uint32 sms_rot_size[12];
-    uint32 sms_rot_physical_ba[12];
+    uint32_t sms_sysconfig;
+    uint32_t sms_sysstatus;
+    uint32_t sms_rg_att[8];
+    uint32_t sms_rg_rdperm[8];
+    uint32_t sms_rg_wrperm[8];
+    uint32_t sms_rg_start[7];
+    uint32_t sms_rg_end[7];
+    uint32_t sms_security_control;
+    uint32_t sms_class_arbiter0;
+    uint32_t sms_class_arbiter1;
+    uint32_t sms_class_arbiter2;
+    uint32_t sms_interclass_arbiter;
+    uint32_t sms_class_rotation[3];
+    uint32_t sms_err_addr;
+    uint32_t sms_err_type;
+    uint32_t sms_pow_ctrl;
+    uint32_t sms_rot_control[12];
+    uint32_t sms_rot_size[12];
+    uint32_t sms_rot_physical_ba[12];
 };
 
 static uint64_t omap3_sms_read(void *opaque, hwaddr addr,
@@ -4032,7 +4158,6 @@ static void omap3_reset(void *opaque)
     }
     omap_synctimer_reset(s->synctimer);
     omap_sdrc_reset(s->sdrc);
-    omap_gpmc_reset(s->gpmc);
 
     omap3_boot_rom_emu(s);
 }
@@ -4053,10 +4178,10 @@ static int omap3_validate_addr(struct omap_mpu_state_s *s,
 struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                                         int model,
                                         unsigned long sdram_size,
-                                        CharDriverState *chr_uart1,
-                                        CharDriverState *chr_uart2,
-                                        CharDriverState *chr_uart3,
-                                        CharDriverState *chr_uart4)
+                                        Chardev *chr_uart1,
+                                        Chardev *chr_uart2,
+                                        Chardev *chr_uart3,
+                                        Chardev *chr_uart4)
 {
     struct omap_mpu_state_s *s = g_malloc0(sizeof(*s));
     qemu_irq drqs[4];
@@ -4069,7 +4194,7 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
         hw_error("%s: invalid cpu model (%d)", __FUNCTION__, model);
     }
     s->mpu_model = model;
-    s->cpu = cpu_arm_init("cortex-a8-r2");
+    s->cpu = ARM_CPU(cpu_create(ARM_CPU_TYPE_NAME("cortex-a8")));
     if (!s->cpu) {
         hw_error("%s: Unable to find CPU definition", __FUNCTION__);
     }
@@ -4085,14 +4210,13 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     memory_region_init_ram(&s->sram, NULL, "omap3_sram", s->sram_size, &error_fatal);
     memory_region_add_subregion(sysmem, OMAP3_SRAM_BASE, &s->sram);
 
-    s->l4 = omap_l4_init(sysmem, OMAP3_L4_BASE, L4A_COUNT, L4ID_COUNT);
+    s->l4 = omap_l4_init(sysmem, OMAP3_L4_BASE, L4A_COUNT);
 
-    s->ih[0] = qdev_create(NULL, "omap2-intc");
-    qdev_prop_set_uint8(s->ih[0], "revision", 0x40);
-    qdev_prop_set_ptr(s->ih[0], "fclk", omap_findclk(s, "omap3_mpu_intc_fclk"));
-    qdev_prop_set_ptr(s->ih[0], "iclk", omap_findclk(s, "omap3_mpu_intc_iclk"));
-    qdev_init_nofail(s->ih[0]);
+    s->ih[0] = qdev_new(TYPE_OMAP_INTC);
+    omap_intc_set_fclk(OMAP_INTC(s->ih[0]), omap_findclk(s, "omap3_mpu_intc_fclk"));
+    omap_intc_set_iclk(OMAP_INTC(s->ih[0]), omap_findclk(s, "omap3_mpu_intc_iclk"));
     busdev = SYS_BUS_DEVICE(s->ih[0]);
+    sysbus_realize_and_unref(busdev, &error_fatal);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_IRQ));
     sysbus_connect_irq(busdev, 1,
@@ -4106,10 +4230,8 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                              omap_findclk(s, "omap3_sdma_fclk"),
                              omap_findclk(s, "omap3_sdma_iclk"));
     s->port->addr_valid = omap3_validate_addr;
-    soc_dma_port_add_mem(s->dma, memory_region_get_ram_ptr(&s->sdram),
-                         OMAP2_Q2_BASE, s->sdram_size);
-    soc_dma_port_add_mem(s->dma, memory_region_get_ram_ptr(&s->sram),
-                         OMAP2_SRAM_BASE, s->sram_size);
+    soc_dma_port_add_mem(s->dma, OMAP3_Q2_BASE, s->sdram_size);
+    soc_dma_port_add_mem(s->dma, OMAP3_SRAM_BASE, s->sram_size);
 
     s->omap3_cm = omap3_cm_init(omap3_l4ta_init(s->l4, L4A_CM),
                                 NULL, NULL, NULL, s);
@@ -4196,79 +4318,50 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
 
     s->sdrc = omap_sdrc_init(sysmem, 0x6d000000);
 
-    s->gpmc = omap_gpmc_init(s, 0x6e000000,
-                             qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPMC_IRQ),
-                             s->drq[OMAP3XXX_DMA_GPMC]);
+    /*
+     * GPMC (and the NAND/NOR flash it would otherwise front) deliberately
+     * not wired up: NAND emulation (hw/block/nand.c) no longer exists in
+     * this QEMU version, and the real unit boots from MMC/SD, not NAND.
+     * Leaving GPMC_CONFIG1_0 (0x6e000060) unmapped means the boot ROM's
+     * own NOR/NAND probe in omap3_boot_rom_emu() reads back zero and
+     * correctly falls through to the MMC/SD boot path, matching the real
+     * unit's own boot sequence.
+     */
+    s->gpmc = NULL;
 
-    s->uart[0] = qdev_create(NULL, "omap_uart");
-    s->uart[0]->id = "uart1";
-    qdev_prop_set_uint32(s->uart[0], "mmio_size", 0x1000);
-    qdev_prop_set_uint32(s->uart[0], "baudrate",
-                         omap_clk_getrate(omap_findclk(s, "omap3_uart1_fclk"))
-                         / 16);
-    qdev_prop_set_chr(s->uart[0], "chardev", chr_uart1);
-    qdev_prop_set_uint32(s->uart[0], "revision", uart_revision);
-    qdev_init_nofail(s->uart[0]);
-    busdev = SYS_BUS_DEVICE(s->uart[0]);
-    sysbus_connect_irq(busdev, 0,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART1_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_UART1_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_UART1_RX]);
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4,L4A_UART1), 0));
+    /*
+     * omap_uart.c in this QEMU version is a simplified, plain-struct
+     * wrapper around serial_mm_init() (no QOM device, no DMA irq
+     * outputs, no revision/sysconfig register model) rather than the
+     * full qdev-based OMAP3 UART of the 2014 source. That's adequate
+     * for a boot-time serial console; DMA-driven UART transfer isn't
+     * wired up here as a result (uart_revision is now unused).
+     */
+    (void)uart_revision;
+    s->uart[0] = omap_uart_init(
+        omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_UART1), 0),
+        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART1_IRQ),
+        omap_findclk(s, "omap3_uart1_fclk"), NULL, NULL, NULL,
+        "uart1", chr_uart1);
 
-    s->uart[1] = qdev_create(NULL, "omap_uart");
-    s->uart[1]->id = "uart2";
-    qdev_prop_set_uint32(s->uart[1], "mmio_size", 0x1000);
-    qdev_prop_set_uint32(s->uart[1], "baudrate",
-                         omap_clk_getrate(omap_findclk(s, "omap3_uart2_fclk"))
-                         / 16);
-    qdev_prop_set_chr(s->uart[1], "chardev", chr_uart2);
-    qdev_prop_set_uint32(s->uart[1], "revision", uart_revision);
-    qdev_init_nofail(s->uart[1]);
-    busdev = SYS_BUS_DEVICE(s->uart[1]);
-    sysbus_connect_irq(busdev, 0,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART2_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_UART2_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_UART2_RX]);
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4,L4A_UART2), 0));
+    s->uart[1] = omap_uart_init(
+        omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_UART2), 0),
+        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART2_IRQ),
+        omap_findclk(s, "omap3_uart2_fclk"), NULL, NULL, NULL,
+        "uart2", chr_uart2);
 
-    s->uart[2] = qdev_create(NULL, "omap_uart");
-    s->uart[2]->id = "uart3";
-    qdev_prop_set_uint32(s->uart[2], "mmio_size", 0x1000);
-    qdev_prop_set_uint32(s->uart[2], "baudrate",
-                         omap_clk_getrate(omap_findclk(s, "omap3_uart3_fclk"))
-                         / 16);
-    qdev_prop_set_chr(s->uart[2], "chardev", chr_uart3);
-    qdev_prop_set_uint32(s->uart[2], "revision", uart_revision);
-    qdev_init_nofail(s->uart[2]);
-    busdev = SYS_BUS_DEVICE(s->uart[2]);
-    sysbus_connect_irq(busdev, 0,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART3_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_UART3_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_UART3_RX]);
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4,L4A_UART3), 0));
+    s->uart[2] = omap_uart_init(
+        omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_UART3), 0),
+        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART3_IRQ),
+        omap_findclk(s, "omap3_uart3_fclk"), NULL, NULL, NULL,
+        "uart3", chr_uart3);
 
     if (model == omap3630) {
-        s->uart[3] = qdev_create(NULL, "omap_uart");
-        s->uart[3]->id = "uart4";
-        qdev_prop_set_uint32(s->uart[3], "mmio_size", 0x1000);
-        qdev_prop_set_uint32(s->uart[3], "baudrate",
-                             omap_clk_getrate(omap_findclk(s,
-                                                           "omap3_uart4_fclk"))
-                             / 16);
-        qdev_prop_set_chr(s->uart[3], "chardev", chr_uart4);
-        qdev_prop_set_uint32(s->uart[3], "revision", uart_revision);
-        qdev_init_nofail(s->uart[3]);
-        busdev = SYS_BUS_DEVICE(s->uart[3]);
-        sysbus_connect_irq(busdev, 0,
-                           qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART4_IRQ));
-        sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_UART4_TX]);
-        sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_UART4_RX]);
-        sysbus_mmio_map(busdev, 0, omap_l4_region_base(omap3_l4ta_init(s->l4,
-                                                                L4A_UART4),0));
+        s->uart[3] = omap_uart_init(
+            omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_UART4), 0),
+            qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART4_IRQ),
+            omap_findclk(s, "omap3_uart4_fclk"), NULL, NULL, NULL,
+            "uart4", chr_uart4);
     }
 
     /*
@@ -4281,122 +4374,86 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
      * file dereferences it unconditionally.
      */
 
-    s->gpio = qdev_create(NULL, "omap2-gpio");
-    qdev_prop_set_int32(s->gpio, "mpu_model", s->mpu_model);
-    qdev_prop_set_ptr(s->gpio, "iclk", omap_findclk(s, "omap3_wkup_l4_iclk"));
-    qdev_prop_set_ptr(s->gpio, "fclk0", omap_findclk(s, "omap3_wkup_32k_fclk"));
-    qdev_prop_set_ptr(s->gpio, "fclk1", omap_findclk(s, "omap3_per_32k_fclk"));
-    qdev_prop_set_ptr(s->gpio, "fclk2", omap_findclk(s, "omap3_per_32k_fclk"));
-    qdev_prop_set_ptr(s->gpio, "fclk3", omap_findclk(s, "omap3_per_32k_fclk"));
-    qdev_prop_set_ptr(s->gpio, "fclk4", omap_findclk(s, "omap3_per_32k_fclk"));
-    qdev_prop_set_ptr(s->gpio, "fclk5", omap_findclk(s, "omap3_per_32k_fclk"));
-    qdev_init_nofail(s->gpio);
-    busdev = SYS_BUS_DEVICE(s->gpio);
-    sysbus_connect_irq(busdev, 0,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO1_MPU_IRQ));
-    sysbus_connect_irq(busdev, 3,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO2_MPU_IRQ));
-    sysbus_connect_irq(busdev, 6,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO3_MPU_IRQ));
-    sysbus_connect_irq(busdev, 9,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO4_MPU_IRQ));
-    sysbus_connect_irq(busdev, 12,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO5_MPU_IRQ));
-    sysbus_connect_irq(busdev, 15,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO6_MPU_IRQ));
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO1), 0));
-    sysbus_mmio_map(busdev, 1,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO2), 0));
-    sysbus_mmio_map(busdev, 2,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO3), 0));
-    sysbus_mmio_map(busdev, 3,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO4), 0));
-    sysbus_mmio_map(busdev, 4,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO5), 0));
-    sysbus_mmio_map(busdev, 5,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO6), 0));
+    /*
+     * GPIO deliberately not wired up: hw/gpio/omap_gpio.c in this QEMU
+     * version only implements the OMAP1 GPIO block (TYPE_OMAP1_GPIO);
+     * the OMAP2/3 6-bank GPIO device the 2014 source expected
+     * ("omap2-gpio") was never ported back and isn't needed for the
+     * actual goal here (serial console + USB testing).
+     */
+    s->gpio = NULL;
 
     omap_tap_init(omap3_l4ta_init(s->l4, L4A_TAP), s);
 
-    s->omap3_mmc[0] = qdev_create(NULL, "omap3_mmc");
-    s->omap3_mmc[0]->id = "mmc1";
-    qdev_init_nofail(s->omap3_mmc[0]);
+    /*
+     * DMA irq lines (s->drq[], per-peripheral DMA trigger outputs feeding
+     * the SDMA controller) from the 2014 source aren't wired up in this
+     * port -- MMC/I2C/UART all operate in interrupt/polling mode instead,
+     * which is adequate for boot + USB testing.
+     */
+    s->omap3_mmc[0] = qdev_new("omap3_mmc");
+    s->omap3_mmc[0]->id = g_strdup("mmc1");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_mmc[0]), &error_fatal);
     busdev = SYS_BUS_DEVICE(s->omap3_mmc[0]);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MMC1_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_MMC1_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_MMC1_RX]);
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC1), 0));
-    s->omap3_mmc[1] = qdev_create(NULL, "omap3_mmc");
-    s->omap3_mmc[1]->id = "mmc2";
-    qdev_init_nofail(s->omap3_mmc[1]);
+    s->omap3_mmc[1] = qdev_new("omap3_mmc");
+    s->omap3_mmc[1]->id = g_strdup("mmc2");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_mmc[1]), &error_fatal);
     busdev = SYS_BUS_DEVICE(s->omap3_mmc[1]);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MMC2_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_MMC2_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_MMC2_RX]);
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC2), 0));
-    s->omap3_mmc[2] = qdev_create(NULL, "omap3_mmc");
-    s->omap3_mmc[2]->id = "mmc3";
-    qdev_init_nofail(s->omap3_mmc[2]);
+    s->omap3_mmc[2] = qdev_new("omap3_mmc");
+    s->omap3_mmc[2]->id = g_strdup("mmc3");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_mmc[2]), &error_fatal);
     busdev = SYS_BUS_DEVICE(s->omap3_mmc[2]);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MMC3_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_MMC3_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_MMC3_RX]);
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC3), 0));
 
     /* Later OMAP3 models have a different I2C controller rev */
     i = (s->mpu_model < omap3630) ? 0x3c : 0x40;
 
-    s->i2c[0] = qdev_create(NULL, "omap_i2c");
+    s->i2c[0] = qdev_new(TYPE_OMAP_I2C);
     qdev_prop_set_uint8(s->i2c[0], "revision", i);
-    qdev_prop_set_uint32(s->i2c[0], "fifo-size", 8);
-    qdev_prop_set_ptr(s->i2c[0], "iclk", omap_findclk(s, "omap3_i2c1_iclk"));
-    qdev_prop_set_ptr(s->i2c[0], "fclk", omap_findclk(s, "omap3_i2c1_fclk"));
-    qdev_init_nofail(s->i2c[0]);
+    omap_i2c_set_iclk(OMAP_I2C(s->i2c[0]), omap_findclk(s, "omap3_i2c1_iclk"));
+    omap_i2c_set_fclk(OMAP_I2C(s->i2c[0]), omap_findclk(s, "omap3_i2c1_fclk"));
     busdev = SYS_BUS_DEVICE(s->i2c[0]);
+    sysbus_realize_and_unref(busdev, &error_fatal);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_I2C1_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_I2C1_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_I2C1_RX]);
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4,L4A_I2C1), 0));
 
-    s->i2c[1] = qdev_create(NULL, "omap_i2c");
+    s->i2c[1] = qdev_new(TYPE_OMAP_I2C);
     qdev_prop_set_uint8(s->i2c[1], "revision", i);
-    qdev_prop_set_uint32(s->i2c[1], "fifo-size", 8);
-    qdev_prop_set_ptr(s->i2c[1], "iclk", omap_findclk(s, "omap3_i2c2_iclk"));
-    qdev_prop_set_ptr(s->i2c[1], "fclk", omap_findclk(s, "omap3_i2c2_fclk"));
-    qdev_init_nofail(s->i2c[1]);
+    omap_i2c_set_iclk(OMAP_I2C(s->i2c[1]), omap_findclk(s, "omap3_i2c2_iclk"));
+    omap_i2c_set_fclk(OMAP_I2C(s->i2c[1]), omap_findclk(s, "omap3_i2c2_fclk"));
     busdev = SYS_BUS_DEVICE(s->i2c[1]);
+    sysbus_realize_and_unref(busdev, &error_fatal);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_I2C2_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_I2C2_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_I2C2_RX]);
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4,L4A_I2C2), 0));
 
-    s->i2c[2] = qdev_create(NULL, "omap_i2c");
+    s->i2c[2] = qdev_new(TYPE_OMAP_I2C);
     qdev_prop_set_uint8(s->i2c[2], "revision", i);
-    qdev_prop_set_uint32(s->i2c[2], "fifo-size", 64);
-    qdev_prop_set_ptr(s->i2c[2], "iclk", omap_findclk(s, "omap3_i2c3_iclk"));
-    qdev_prop_set_ptr(s->i2c[2], "fclk", omap_findclk(s, "omap3_i2c3_fclk"));
-    qdev_init_nofail(s->i2c[2]);
+    omap_i2c_set_iclk(OMAP_I2C(s->i2c[2]), omap_findclk(s, "omap3_i2c3_iclk"));
+    omap_i2c_set_fclk(OMAP_I2C(s->i2c[2]), omap_findclk(s, "omap3_i2c3_fclk"));
     busdev = SYS_BUS_DEVICE(s->i2c[2]);
+    sysbus_realize_and_unref(busdev, &error_fatal);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_I2C3_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_I2C3_TX]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_I2C3_RX]);
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4,L4A_I2C3), 0));
 
-    s->omap3_usb_otg = qdev_create(NULL, "omap3_hsusb_otg");
-    qdev_init_nofail(s->omap3_usb_otg);
+    s->omap3_usb_otg = qdev_new("omap3_hsusb_otg");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_usb_otg), &error_fatal);
     busdev = SYS_BUS_DEVICE(s->omap3_usb_otg);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_HSUSB_MC));
@@ -4409,8 +4466,8 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_USBHS_OTG),
                                         0));
 
-    s->omap3_usb_host = qdev_create(NULL, "omap3_hsusb_host");
-    qdev_init_nofail(s->omap3_usb_host);
+    s->omap3_usb_host = qdev_new("omap3_hsusb_host");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_usb_host), &error_fatal);
     busdev =  SYS_BUS_DEVICE(s->omap3_usb_host);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_EHCI_IRQ));
@@ -4424,53 +4481,24 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     sysbus_mmio_map(busdev, 1, omap_l4_region_base(usbhost_ta, 0));
     sysbus_mmio_map(busdev, 2, omap_l4_region_base(usbhost_ta, 2));
 
-    s->omap3_usb_ohci = qdev_create(NULL, "sysbus-ohci");
+    s->omap3_usb_ohci = qdev_new("sysbus-ohci");
     qdev_prop_set_uint32(s->omap3_usb_ohci, "num-ports", 3);
     qdev_prop_set_uint64(s->omap3_usb_ohci, "dma-offset", 0);
-    qdev_init_nofail(s->omap3_usb_ohci);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_usb_ohci), &error_fatal);
     busdev = SYS_BUS_DEVICE(s->omap3_usb_ohci);
     sysbus_mmio_map(busdev, 0, omap_l4_region_base(usbhost_ta, 1));
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_OHCI_IRQ));
 
-    s->mcspi = qdev_create(NULL, "omap_mcspi");
-    qdev_prop_set_int32(s->mcspi, "mpu_model", s->mpu_model);
-    qdev_init_nofail(s->mcspi);
-    busdev = SYS_BUS_DEVICE(s->mcspi);
-    sysbus_connect_irq(busdev, 0,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MCSPI1_IRQ));
-    sysbus_connect_irq(busdev, 1, s->drq[OMAP3XXX_DMA_SPI1_TX0]);
-    sysbus_connect_irq(busdev, 2, s->drq[OMAP3XXX_DMA_SPI1_RX0]);
-    sysbus_connect_irq(busdev, 3, s->drq[OMAP3XXX_DMA_SPI1_TX1]);
-    sysbus_connect_irq(busdev, 4, s->drq[OMAP3XXX_DMA_SPI1_RX1]);
-    sysbus_connect_irq(busdev, 5, s->drq[OMAP3XXX_DMA_SPI1_TX2]);
-    sysbus_connect_irq(busdev, 6, s->drq[OMAP3XXX_DMA_SPI1_RX2]);
-    sysbus_connect_irq(busdev, 7, s->drq[OMAP3XXX_DMA_SPI1_TX3]);
-    sysbus_connect_irq(busdev, 8, s->drq[OMAP3XXX_DMA_SPI1_RX3]);
-    sysbus_connect_irq(busdev, 9,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MCSPI2_IRQ));
-    sysbus_connect_irq(busdev, 10, s->drq[OMAP3XXX_DMA_SPI2_TX0]);
-    sysbus_connect_irq(busdev, 11, s->drq[OMAP3XXX_DMA_SPI2_RX0]);
-    sysbus_connect_irq(busdev, 12, s->drq[OMAP3XXX_DMA_SPI2_TX1]);
-    sysbus_connect_irq(busdev, 13, s->drq[OMAP3XXX_DMA_SPI2_RX1]);
-    sysbus_connect_irq(busdev, 14,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MCSPI3_IRQ));
-    sysbus_connect_irq(busdev, 15, s->drq[OMAP3XXX_DMA_SPI3_TX0]);
-    sysbus_connect_irq(busdev, 16, s->drq[OMAP3XXX_DMA_SPI3_RX0]);
-    sysbus_connect_irq(busdev, 17, s->drq[OMAP3XXX_DMA_SPI3_TX1]);
-    sysbus_connect_irq(busdev, 18, s->drq[OMAP3XXX_DMA_SPI3_RX1]);
-    sysbus_connect_irq(busdev, 19,
-                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MCSPI4_IRQ));
-    sysbus_connect_irq(busdev, 20, s->drq[OMAP3XXX_DMA_SPI4_TX0]);
-    sysbus_connect_irq(busdev, 21, s->drq[OMAP3XXX_DMA_SPI4_RX0]);
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MCSPI1), 0));
-    sysbus_mmio_map(busdev, 1,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MCSPI2), 0));
-    sysbus_mmio_map(busdev, 2,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MCSPI3), 0));
-    sysbus_mmio_map(busdev, 3,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MCSPI4), 0));
+    /*
+     * McSPI deliberately not wired up: hw/ssi/omap_spi.c's
+     * omap_mcspi_init() is a plain-struct, function-based constructor
+     * (not a qdev device) that must be called once per physical SPI
+     * controller and requires a DMA-trigger-irq array this port doesn't
+     * wire up (see the s->drq comment above) -- not needed for the
+     * actual goal here (serial console + USB testing).
+     */
+    s->mcspi = NULL;
 
     omap3_boot_rom_init(s);
 

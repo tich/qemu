@@ -22,8 +22,12 @@
 #include "qemu/osdep.h"
 #include "hw/core/hw-error.h"
 #include "hw/arm/omap.h"
-#include "hw/sd.h"
-#include "hw/sysbus.h"
+#include "hw/sd/sd.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
+#include "qapi/error.h"
+#include "system/block-backend.h"
+#include "hw/core/qdev-properties.h"
 
 /* debug levels:
    0 - no debug
@@ -62,7 +66,8 @@ typedef struct OMAP3MMCState {
     qemu_irq dma[2];
     qemu_irq coverswitch;
     omap_clk clk;
-    SDState *card;
+    SDBus sdbus;
+    bool is_mmc;
 
     uint32_t sysconfig;
     uint32_t sysstatus;
@@ -170,9 +175,11 @@ static void omap3_mmc_reset(DeviceState *dev)
     s->transfer   = 0;
     s->stop       = 0;
 
-    if (s->card) {
-        sd_reset(s->card);
-    }
+    /*
+     * No manual sd_reset(s->card) call needed: modern QEMU's QOM
+     * reset tree automatically propagates reset to any card device
+     * realized onto s->sdbus.
+     */
 }
 
 typedef enum
@@ -300,7 +307,7 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
                host->fifo_len * 4);
         while (host->blen_counter && host->fifo_len < 255) {
             for (i = 0, x = 0; i < 32 && host->blen_counter; i += 8, host->blen_counter--)
-                x |= sd_read_data(host->card) << i;
+                x |= sdbus_read_byte(&host->sdbus) << i;
             host->fifo[(host->fifo_start + host->fifo_len) & 0xff] = x;
             host->fifo_len++;
         }
@@ -324,7 +331,7 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
         TRACE2("%d bytes left to transmit in current block", host->blen_counter);
         while (host->blen_counter && host->fifo_len) {
             for (i = 0; i < 32 && host->blen_counter; i += 8, host->blen_counter--)
-                sd_write_data(host->card, (host->fifo[host->fifo_start] >> i) & 0xff);
+                sdbus_write_byte(&host->sdbus, (host->fifo[host->fifo_start] >> i) & 0xff);
             host->fifo_start++;
             host->fifo_len--;
             host->fifo_start &= 0xff;
@@ -386,7 +393,7 @@ static void omap3_mmc_command(OMAP3MMCState *s)
     request.arg = s->arg;
     request.crc = 0; /* FIXME */
     
-    rsplen = sd_do_command(s->card, &request, response);
+    rsplen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
     
     switch (rsptype) {
         case sd_nore:
@@ -424,7 +431,7 @@ static void omap3_mmc_command(OMAP3MMCState *s)
                     rspstatus = (response[2] << 8) | response[3];
                     break;
                 default:
-                    if (cmd == 8 && !sd_is_mmc(s->card)) {
+                    if (cmd == 8 && !s->is_mmc) {
                         /* r7 */
                         break;
                     }
@@ -612,7 +619,7 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
             if (value & 0x10) {   /* MODE */
                 TRACE("SYSTEST mode is not supported");
             }
-            if ((value & 0x20) && !sd_is_mmc(s->card)) { /* DW8 */
+            if ((value & 0x20) && !s->is_mmc) { /* DW8 */
                 TRACE("8-bit data width is not supported for SD cards");
             }
             if (value & 0x1000) { /* CEATA */
@@ -636,7 +643,7 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
             break;
         case 0x10c: /* MMCHS_CMD */
             TRACE2("CMD = %08x", value);
-            if (!s->card) {
+            if (!sdbus_get_inserted(&s->sdbus)) {
                 s->stat |= STAT_CTO;
             } else {
                 /* TODO: writing to bits 0-15 should have no effect during
@@ -739,44 +746,52 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
     }
 }
 
+static uint64_t omap3_mmc_ops_read_wrap(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (size) {
+    case 1: return omap_badwidth_read32(opaque, addr);
+    case 2: return omap_badwidth_read32(opaque, addr);
+    default: return omap3_mmc_read(opaque, addr);
+    }
+}
+
+static void omap3_mmc_ops_write_wrap(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    switch (size) {
+    case 1: omap_badwidth_write32(opaque, addr, value); break;
+    case 2: omap_badwidth_write32(opaque, addr, value); break;
+    default: omap3_mmc_write(opaque, addr, value); break;
+    }
+}
+
 static const MemoryRegionOps omap3_mmc_ops = {
-    .old_mmio = {
-        .read = {
-            omap_badwidth_read32,
-            omap_badwidth_read32,
-            omap3_mmc_read,
-        },
-        .write = {
-            omap_badwidth_write32,
-            omap_badwidth_write32,
-            omap3_mmc_write,
-        },
-    },
+    .read = omap3_mmc_ops_read_wrap,
+    .write = omap3_mmc_ops_write_wrap,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
-static int omap3_mmc_init(SysBusDevice *dev)
+static void omap3_mmc_realize(DeviceState *dev, Error **errp)
 {
     OMAP3MMCState *s = OMAP3_MMC(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
-    sysbus_init_irq(dev, &s->irq);
-    sysbus_init_irq(dev, &s->dma[0]);
-    sysbus_init_irq(dev, &s->dma[1]);
+    sysbus_init_irq(sbd, &s->irq);
+    sysbus_init_irq(sbd, &s->dma[0]);
+    sysbus_init_irq(sbd, &s->dma[1]);
     memory_region_init_io(&s->iomem, OBJECT(s), &omap3_mmc_ops, s,
                           "omap3_mmc", 0x1000);
-    sysbus_init_mmio(dev, &s->iomem);
-    return 0;
+    sysbus_init_mmio(sbd, &s->iomem);
+    qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, dev, "sd-bus");
 }
 
-static void omap3_mmc_class_init(ObjectClass *klass, void *data)
+static void omap3_mmc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    SysBusDeviceClass *k = SYS_BUS_DEVICE_CLASS(klass);
-    k->init = omap3_mmc_init;
-    dc->reset = omap3_mmc_reset;
+    dc->realize = omap3_mmc_realize;
+    device_class_set_legacy_reset(dc, omap3_mmc_reset);
 }
 
-static TypeInfo omap3_mmc_info = {
+static const TypeInfo omap3_mmc_info = {
     .name = TYPE_OMAP3_MMC,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(OMAP3MMCState),
@@ -788,15 +803,19 @@ static void omap3_mmc_register_types(void)
     type_register_static(&omap3_mmc_info);
 }
 
-void omap3_mmc_attach(DeviceState *dev, BlockDriverState *bs,
+void omap3_mmc_attach(DeviceState *dev, BlockBackend *blk,
                       int is_spi, int is_mmc)
 {
     OMAP3MMCState *s = OMAP3_MMC(dev);
+    DeviceState *carddev;
 
-    if (s->card) {
+    if (sdbus_get_inserted(&s->sdbus)) {
         hw_error("%s: card already attached!", __FUNCTION__);
     }
-    s->card = sd_init(bs, is_spi, is_mmc);
+    s->is_mmc = is_mmc;
+    carddev = qdev_new(is_spi ? TYPE_SD_CARD_SPI : TYPE_SD_CARD);
+    qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
+    qdev_realize_and_unref(carddev, BUS(&s->sdbus), &error_fatal);
 }
 
 type_init(omap3_mmc_register_types)

@@ -41,10 +41,12 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "system/system.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/omap.h"
 #include "hw/arm/machines-qom.h"
-#include "hw/boards.h"
+#include "hw/core/boards.h"
 #include "hw/i2c/i2c.h"
 #include "hw/misc/twl4030.h"
 #include "net/net.h"

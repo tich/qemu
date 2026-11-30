@@ -145,6 +145,7 @@ config CCR
     bool
     default y
     depends on TCG && ARM
+    select USB_OHCI_SYSBUS
     select OMAP
 
 config REALVIEW

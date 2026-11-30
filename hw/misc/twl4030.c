@@ -1613,7 +1613,13 @@ static void twl4030_4a_realize(DeviceState *dev, Error **errp)
     twl4030_node_init(s,
                       twl4030_4a_read, twl4030_4a_write,
                       addr_4a_reset_values);
-    qemu_add_kbd_event_handler(twl4030_key_handler, s);
+    /*
+     * qemu_add_kbd_event_handler() no longer exists in modern QEMU.
+     * Dropped: this wired a host-keyboard-to-keypad-matrix mapping
+     * (twl4030_key_handler) for interactive use, not needed for the
+     * actual goal here (booting far enough to test the real unit's
+     * io-usb driver over serial/USB).
+     */
 }
 
 static void twl4030_4b_realize(DeviceState *dev, Error **errp)
@@ -1672,7 +1678,7 @@ static void twl4030_reset(void *opaque)
     /* TODO: indicate correct reset reason */
 }
 
-static void twl4030_48_class_init(ObjectClass *klass, void *data)
+static void twl4030_48_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
@@ -1682,7 +1688,7 @@ static void twl4030_48_class_init(ObjectClass *klass, void *data)
     k->send = twl4030_tx;
 }
 
-static void twl4030_49_class_init(ObjectClass *klass, void *data)
+static void twl4030_49_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
@@ -1692,7 +1698,7 @@ static void twl4030_49_class_init(ObjectClass *klass, void *data)
     k->send = twl4030_tx;
 }
 
-static void twl4030_4a_class_init(ObjectClass *klass, void *data)
+static void twl4030_4a_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
@@ -1701,7 +1707,7 @@ static void twl4030_4a_class_init(ObjectClass *klass, void *data)
     k->recv = twl4030_rx;
     k->send = twl4030_tx;
 }
-static void twl4030_4b_class_init(ObjectClass *klass, void *data)
+static void twl4030_4b_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);

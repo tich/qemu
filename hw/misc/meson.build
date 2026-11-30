@@ -172,7 +172,6 @@ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
 system_ss.add(when: 'CONFIG_CCR', if_true: files(
   'omap3_boot.c',
   'twl4030.c',
-  'omap_gpmc.c',
   'omap_sdrc.c',
   'omap_l4.c',
   'omap_tap.c',

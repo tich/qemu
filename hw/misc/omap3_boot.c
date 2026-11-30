@@ -51,6 +51,24 @@ static int64_t omap3_blk_pread(BlockBackend *blk, int64_t offset,
     return blk_pread(blk, offset, bytes, buf, 0) == 0 ? bytes : 0;
 }
 
+/*
+ * cpu_physical_memory_read/write() no longer exist in modern QEMU --
+ * replaced by the AddressSpace-based API. These thin wrappers keep
+ * this file's calls (ported unchanged from qemu-linaro 2014.01)
+ * working without touching each of the many call sites below.
+ */
+static void cpu_physical_memory_read(hwaddr addr, void *buf, hwaddr len)
+{
+    address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                       buf, len);
+}
+
+static void cpu_physical_memory_write(hwaddr addr, const void *buf, hwaddr len)
+{
+    address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                        buf, len);
+}
+
 //#define OMAP3_BOOT_DEBUG
 
 #ifdef OMAP3_BOOT_DEBUG

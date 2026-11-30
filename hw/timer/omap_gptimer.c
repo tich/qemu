@@ -490,6 +490,12 @@ static const MemoryRegionOps omap_gp_timer_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
+/* if the clock source of gptimer changes, rate must be regenerated */
+void omap_gp_timer_change_clk(struct omap_gp_timer_s *timer)
+{
+    timer->rate = omap_clk_getrate(timer->clk);
+}
+
 struct omap_gp_timer_s *omap_gp_timer_init(struct omap_target_agent_s *ta,
                 qemu_irq irq, omap_clk fclk, omap_clk iclk)
 {
