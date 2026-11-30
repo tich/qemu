@@ -476,6 +476,20 @@ static void omap3_mmc_command(OMAP3MMCState *s)
         }
     }
     s->stat |= timeout ? STAT_CTO : STAT_CC;
+    /*
+     * Real command completion (CC) or timeout (CTO) is an interrupt
+     * source (TRM: MMCHS_IE/MMCHS_ISE bits 0 and 16 respectively), and
+     * real drivers that wait on the interrupt rather than polling
+     * MMCHS_STAT directly -- confirmed via disassembling the real
+     * devb-mmcsd-pasa-ccr binary, which calls InterruptMask/
+     * InterruptUnmask and blocks on the interrupt event rather than
+     * spin-reading STAT -- never saw this completion without this
+     * call. MLO's own SD reads happen to poll STAT directly and so
+     * never exercised this gap; this port's CMD0 reaching STAT_CC
+     * without ever raising the interrupt line was silently fine for
+     * MLO and silently broken for every other driver.
+     */
+    omap3_mmc_interrupts_update(s);
 }
 
 /*
