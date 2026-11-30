@@ -4473,8 +4473,13 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                        omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC1_TX));
     sysbus_connect_irq(busdev, 2,
                        omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC1_RX));
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC1), 0));
+    {
+        hwaddr mmc1_base = omap_l4_region_base(
+                               omap3_l4ta_init(s->l4, L4A_MMC1), 0);
+        sysbus_mmio_map(busdev, 0, mmc1_base);
+        omap3_sdma_register_fifo(s->sdma, mmc1_base + 0x120,
+                                 s->omap3_mmc[0]);
+    }
     s->omap3_mmc[1] = qdev_new("omap3_mmc");
     s->omap3_mmc[1]->id = g_strdup("mmc2");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_mmc[1]), &error_fatal);
@@ -4485,8 +4490,13 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                        omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC2_TX));
     sysbus_connect_irq(busdev, 2,
                        omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC2_RX));
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC2), 0));
+    {
+        hwaddr mmc2_base = omap_l4_region_base(
+                               omap3_l4ta_init(s->l4, L4A_MMC2), 0);
+        sysbus_mmio_map(busdev, 0, mmc2_base);
+        omap3_sdma_register_fifo(s->sdma, mmc2_base + 0x120,
+                                 s->omap3_mmc[1]);
+    }
     s->omap3_mmc[2] = qdev_new("omap3_mmc");
     s->omap3_mmc[2]->id = g_strdup("mmc3");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->omap3_mmc[2]), &error_fatal);
@@ -4503,8 +4513,13 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                        omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC3_TX));
     sysbus_connect_irq(busdev, 2,
                        omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC3_RX));
-    sysbus_mmio_map(busdev, 0,
-                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC3), 0));
+    {
+        hwaddr mmc3_base = omap_l4_region_base(
+                               omap3_l4ta_init(s->l4, L4A_MMC3), 0);
+        sysbus_mmio_map(busdev, 0, mmc3_base);
+        omap3_sdma_register_fifo(s->sdma, mmc3_base + 0x120,
+                                 s->omap3_mmc[2]);
+    }
 
     /* Later OMAP3 models have a different I2C controller rev */
     i = (s->mpu_model < omap3630) ? 0x3c : 0x40;

@@ -478,10 +478,67 @@ static void omap3_mmc_command(OMAP3MMCState *s)
     s->stat |= timeout ? STAT_CTO : STAT_CC;
 }
 
+/*
+ * Direct (non-MMIO-transaction) FIFO accessors, called by the real
+ * SDMA engine (hw/dma/omap_dma4.c) instead of address_space_read/
+ * write(). A DMA-triggered transfer happens synchronously from inside
+ * this same device's own CMD-register write handler's call chain
+ * (CMD write -> omap3_mmc_command() -> ... -> qemu_irq_raise(dma) ->
+ * SDMA's DRQ handler), so routing it back through this device's own
+ * MemoryRegion would be a real re-entrant access, which QEMU's memory
+ * core blocks. These do the exact same thing case 0x120 below does,
+ * just as a direct function call instead of a simulated transaction,
+ * so they're also safe to call synchronously.
+ */
+uint32_t omap3_mmc_fifo_read(DeviceState *dev)
+{
+    OMAP3MMCState *s = OMAP3_MMC(dev);
+    uint32_t i;
+
+    /* in PIO mode, access allowed only when BRE is set */
+    if (!(s->cmd & 1) && !(s->pstate & 0x0800)) {
+        s->stat |= STAT_BADA;
+        i = 0;
+    } else {
+        i = s->fifo[s->fifo_start];
+        s->fifo[s->fifo_start] = 0;
+        if (s->fifo_len == 0) {
+            TRACE("FIFO underrun");
+            return i;
+        }
+        s->fifo_start++;
+        s->fifo_len--;
+        s->fifo_start &= 255;
+        omap3_mmc_transfer(s);
+        omap3_mmc_fifolevel_update(s);
+    }
+    omap3_mmc_interrupts_update(s);
+    return i;
+}
+
+void omap3_mmc_fifo_write(DeviceState *dev, uint32_t value)
+{
+    OMAP3MMCState *s = OMAP3_MMC(dev);
+
+    /* in PIO mode, access allowed only when BWE is set */
+    if (!(s->cmd & 1) && !(s->pstate & 0x0400)) {
+        s->stat |= STAT_BADA;
+    } else {
+        if (s->fifo_len == 256) {
+            TRACE("FIFO overrun");
+            return;
+        }
+        s->fifo[(s->fifo_start + s->fifo_len) & 255] = value;
+        s->fifo_len++;
+        omap3_mmc_transfer(s);
+        omap3_mmc_fifolevel_update(s);
+    }
+    omap3_mmc_interrupts_update(s);
+}
+
 static uint32_t omap3_mmc_read(void *opaque, hwaddr addr)
 {
     OMAP3MMCState *s = (OMAP3MMCState *) opaque;
-    uint32_t i ;
 
     switch (addr) {
         case 0x10:
@@ -524,25 +581,7 @@ static uint32_t omap3_mmc_read(void *opaque, hwaddr addr)
             TRACE2("RSP76 = %08x", s->rsp76);
             return s->rsp76;
         case 0x120:
-            /* in PIO mode, access allowed only when BRE is set */
-            if (!(s->cmd & 1) && !(s->pstate & 0x0800)) {
-                s->stat |= STAT_BADA;
-                i = 0;
-            } else {
-                i = s->fifo[s->fifo_start];
-                s->fifo[s->fifo_start] = 0;
-                if (s->fifo_len == 0) {
-                    TRACE("FIFO underrun");
-                    return i;
-                }
-                s->fifo_start++;
-                s->fifo_len--;
-                s->fifo_start &= 255;
-                omap3_mmc_transfer(s);
-                omap3_mmc_fifolevel_update(s);
-            }
-            omap3_mmc_interrupts_update(s);
-            return i;
+            return omap3_mmc_fifo_read(DEVICE(s));
         case 0x124: /* MMCHS_PSTATE */
             TRACE2("PSTATE = %08x", s->pstate);
             return s->pstate;
@@ -662,20 +701,7 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
             omap3_mmc_interrupts_update(s);
             break;
         case 0x120:
-            /* in PIO mode, access allowed only when BWE is set */
-            if (!(s->cmd & 1) && !(s->pstate & 0x0400)) {
-                s->stat |= STAT_BADA;
-            } else {
-                if (s->fifo_len == 256) {
-                    TRACE("FIFO overrun");
-                    break;
-                }
-                s->fifo[(s->fifo_start + s->fifo_len) & 255] = value;
-                s->fifo_len++;
-                omap3_mmc_transfer(s);
-                omap3_mmc_fifolevel_update(s);
-            }
-            omap3_mmc_interrupts_update(s);
+            omap3_mmc_fifo_write(DEVICE(s), value);
             break;
         case 0x128: /* MMCHS_HCTL */
             TRACE2("HCTL = %08x", value);

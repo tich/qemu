@@ -193,6 +193,12 @@ void omap3_cpu_set_mvbar(struct omap_mpu_state_s *s, uint32_t mvbar);
 
 /* omap_dma4.c: real OMAP3 System DMA (SDMA) controller. */
 qemu_irq omap3_sdma_drq(DeviceState *dma, int sync);
+void omap3_sdma_register_fifo(DeviceState *dma, hwaddr addr,
+                              DeviceState *target);
+
+/* hw/sd/omap3_mmc.c: direct FIFO accessors for omap3_sdma's use. */
+uint32_t omap3_mmc_fifo_read(DeviceState *dev);
+void omap3_mmc_fifo_write(DeviceState *dev, uint32_t value);
 
 struct dma_irq_map {
     int ih;

@@ -45,7 +45,6 @@
 #include "hw/arm/omap.h"
 #include "qapi/error.h"
 #include "system/address-spaces.h"
-#include "qemu/main-loop.h"
 
 #define TYPE_OMAP3_SDMA "omap3_sdma"
 #define OMAP3_SDMA(obj) OBJECT_CHECK(Omap3SDMAState, (obj), TYPE_OMAP3_SDMA)
@@ -138,15 +137,33 @@ typedef struct Omap3SDMAState {
      * A DRQ pulse arrives synchronously from inside the triggering
      * peripheral's own MMIO write handler (e.g. hw/sd/omap3_mmc.c's
      * CMD-register write -> omap3_mmc_command() -> ... ->
-     * qemu_irq_raise(dma[1])). Actually performing the transfer right
-     * there would mean address_space_read()/write() re-entering that
-     * same peripheral's MemoryRegion mid-transaction, which QEMU's
-     * memory core blocks ("Blocked re-entrant IO"). Defer the real
-     * transfer to a bottom-half instead, so it runs after the
-     * triggering write's call stack has fully unwound.
+     * qemu_irq_raise(dma[1])). Performing the transfer with
+     * address_space_read()/write() right there would mean re-entering
+     * that same peripheral's MemoryRegion mid-transaction, which
+     * QEMU's memory core blocks ("Blocked re-entrant IO"). Worse,
+     * deferring it to a bottom-half (the first approach tried here)
+     * doesn't actually fix the real problem: the guest CPU keeps
+     * running in the meantime, and on real hardware the DMA completes
+     * far faster than software can act on it, so guest code that
+     * polls for completion immediately after triggering the transfer
+     * (as this port's one real consumer, hw/sd/omap3_mmc.c's CMD17/
+     * CMD18 handling, does) races ahead of a bottom-half and sees
+     * "not done yet". So instead: known peripheral FIFO registers
+     * (registered via omap3_sdma_register_fifo()) are read/written
+     * through a direct function call that bypasses the MemoryRegion
+     * transaction machinery entirely (see hw/sd/omap3_mmc.c's
+     * omap3_mmc_fifo_read/write()), which is both safe to call
+     * synchronously and has no re-entrancy concern since it never
+     * goes through address_space_read/write at all. That makes the
+     * whole transfer safe to run synchronously, right when the DRQ
+     * fires, matching how fast real DMA hardware actually is relative
+     * to guest software.
      */
-    QEMUBH *bh;
-    uint32_t pending_drq;   /* bitmap of channels with a queued transfer */
+    struct {
+        hwaddr addr;
+        DeviceState *target;
+    } fifo_map[8];
+    int num_fifo;
 
     Omap3SDMAChannel ch[SDMA_NUM_CHANNELS];
 } Omap3SDMAState;
@@ -206,6 +223,47 @@ static uint32_t omap3_sdma_step_addr(uint32_t addr, int amode,
 }
 
 /* Transfer one whole frame (CEN elements) for channel num. */
+static DeviceState *omap3_sdma_fifo_lookup(Omap3SDMAState *s, hwaddr addr)
+{
+    int i;
+
+    for (i = 0; i < s->num_fifo; i++) {
+        if (s->fifo_map[i].addr == addr) {
+            return s->fifo_map[i].target;
+        }
+    }
+    return NULL;
+}
+
+static void omap3_sdma_elem_read(Omap3SDMAState *s, hwaddr addr,
+                                 uint8_t *buf, unsigned elem_size)
+{
+    DeviceState *fifo = omap3_sdma_fifo_lookup(s, addr);
+
+    if (fifo) {
+        uint32_t v = omap3_mmc_fifo_read(fifo);
+        memcpy(buf, &v, elem_size);
+    } else {
+        address_space_read(&address_space_memory, addr,
+                           MEMTXATTRS_UNSPECIFIED, buf, elem_size);
+    }
+}
+
+static void omap3_sdma_elem_write(Omap3SDMAState *s, hwaddr addr,
+                                  const uint8_t *buf, unsigned elem_size)
+{
+    DeviceState *fifo = omap3_sdma_fifo_lookup(s, addr);
+
+    if (fifo) {
+        uint32_t v = 0;
+        memcpy(&v, buf, elem_size);
+        omap3_mmc_fifo_write(fifo, v);
+    } else {
+        address_space_write(&address_space_memory, addr,
+                            MEMTXATTRS_UNSPECIFIED, buf, elem_size);
+    }
+}
+
 static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
 {
     Omap3SDMAChannel *c = &s->ch[num];
@@ -216,12 +274,10 @@ static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
     uint32_t i;
 
     for (i = 0; i < elements; i++) {
-        uint8_t buf[4];
+        uint8_t buf[4] = {0};
 
-        address_space_read(&address_space_memory, c->cur_ssa,
-                           MEMTXATTRS_UNSPECIFIED, buf, elem_size);
-        address_space_write(&address_space_memory, c->cur_dsa,
-                            MEMTXATTRS_UNSPECIFIED, buf, elem_size);
+        omap3_sdma_elem_read(s, c->cur_ssa, buf, elem_size);
+        omap3_sdma_elem_write(s, c->cur_dsa, buf, elem_size);
 
         c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, elem_size,
                                           (int16_t)c->csei, false, 0);
@@ -266,21 +322,6 @@ static void omap3_sdma_channel_start(Omap3SDMAState *s, int num)
     /* Otherwise wait for DRQ pulses, handled by omap3_sdma_drq_handler(). */
 }
 
-static void omap3_sdma_bh(void *opaque)
-{
-    Omap3SDMAState *s = opaque;
-    int ch;
-
-    for (ch = 0; ch < SDMA_NUM_CHANNELS; ch++) {
-        if (s->pending_drq & (1u << ch)) {
-            s->pending_drq &= ~(1u << ch);
-            if (s->ch[ch].ccr & CCR_ENABLE) {
-                omap3_sdma_run_frame(s, ch);
-            }
-        }
-    }
-}
-
 static void omap3_sdma_drq_handler(void *opaque, int line, int level)
 {
     Omap3SDMAState *s = opaque;
@@ -290,15 +331,20 @@ static void omap3_sdma_drq_handler(void *opaque, int line, int level)
         return;
     }
 
+    /*
+     * Run synchronously: see the Omap3SDMAState::fifo_map comment for
+     * why this is both safe (no re-entrant MemoryRegion access, since
+     * known peripheral FIFOs are reached via a direct function call)
+     * and necessary (guest code polls for completion immediately
+     * after triggering the transfer, faster than a deferred bottom-half
+     * would run).
+     */
     for (ch = 0; ch < SDMA_NUM_CHANNELS; ch++) {
         Omap3SDMAChannel *c = &s->ch[ch];
 
         if ((c->ccr & CCR_ENABLE) && omap3_sdma_channel_sync(c) == line) {
-            s->pending_drq |= (1u << ch);
+            omap3_sdma_run_frame(s, ch);
         }
-    }
-    if (s->pending_drq) {
-        qemu_bh_schedule(s->bh);
     }
 }
 
@@ -495,8 +541,6 @@ static void omap3_sdma_realize(DeviceState *dev, Error **errp)
     for (i = 0; i < s->num_drq; i++) {
         s->drq_in[i] = qdev_get_gpio_in(dev, i);
     }
-
-    s->bh = qemu_bh_new(omap3_sdma_bh, s);
 }
 
 static void omap3_sdma_class_init(ObjectClass *klass, const void *data)
@@ -529,4 +573,17 @@ qemu_irq omap3_sdma_drq(DeviceState *dma, int sync)
         hw_error("%s: sync number %d out of range", __func__, sync);
     }
     return s->drq_in[sync];
+}
+
+void omap3_sdma_register_fifo(DeviceState *dma, hwaddr addr,
+                              DeviceState *target)
+{
+    Omap3SDMAState *s = OMAP3_SDMA(dma);
+
+    if (s->num_fifo >= ARRAY_SIZE(s->fifo_map)) {
+        hw_error("%s: too many registered FIFOs", __func__);
+    }
+    s->fifo_map[s->num_fifo].addr = addr;
+    s->fifo_map[s->num_fifo].target = target;
+    s->num_fifo++;
 }
