@@ -188,6 +188,8 @@ struct soc_dma_s *omap_dma_init(hwaddr base, qemu_irq *irqs,
                                 qemu_irq lcd_irq,
                                 struct omap_mpu_state_s *mpu, omap_clk clk);
 void omap_dma_reset(struct soc_dma_s *s);
+void omap3_cpu_set_vbar(struct omap_mpu_state_s *s, uint32_t vbar);
+void omap3_cpu_set_mvbar(struct omap_mpu_state_s *s, uint32_t mvbar);
 
 struct dma_irq_map {
     int ih;
@@ -607,6 +609,11 @@ struct omap_gpmc_s *omap_gpmc_init(struct omap_mpu_state_s *mpu,
 void omap_gpmc_reset(struct omap_gpmc_s *s);
 void omap_gpmc_attach(struct omap_gpmc_s *s, int cs, MemoryRegion *iomem);
 void omap_gpmc_attach_nand(struct omap_gpmc_s *s, int cs, DeviceState *nand);
+# define cpu_is_omap310(cpu)		(cpu->mpu_model == omap310)
+# define cpu_is_omap1510(cpu)		(cpu->mpu_model == omap1510)
+# define cpu_is_omap2410(cpu)		(cpu->mpu_model == omap2410)
+# define cpu_is_omap2420(cpu)		(cpu->mpu_model == omap2420)
+# define cpu_is_omap2430(cpu)		(cpu->mpu_model == omap2430)
 # define cpu_is_omap3430(cpu)		(cpu->mpu_model == omap3430)
 # define cpu_is_omap3630(cpu)           (cpu->mpu_model == omap3630)
 # define cpu_class_omap3(cpu) \

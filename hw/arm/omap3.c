@@ -105,16 +105,97 @@ void omap_badwidth_write32(void *opaque, hwaddr addr, uint32_t value)
 }
 
 /*
+ * Sets the secure-world AArch32 VBAR (vector base address). Needed by
+ * omap3_boot.c's boot-ROM emulation: it starts the CPU directly at the
+ * SRAM copy of the boot ROM via cpu_set_pc() rather than through a real
+ * reset-vector fetch, so it must also explicitly point the exception
+ * vector base at that same SRAM address -- on real hardware this
+ * happens implicitly because the boot ROM/SRAM is aliased to address 0
+ * at the earliest reset state. Without this, an exception taken while
+ * running the boot ROM (e.g. the VBAR-setup code's own deliberate
+ * MCR2-to-undefined-instruction probe) looks up the vector table at
+ * whatever VBAR defaults to (0) instead of the boot ROM's own table,
+ * and the CPU runs off into unmapped memory.
+ * omap3_boot.c can't do this itself: it's compiled in a source set
+ * that may not include target/arm/cpu.h.
+ */
+void omap3_cpu_set_vbar(struct omap_mpu_state_s *s, uint32_t vbar)
+{
+    s->cpu->env.cp15.vbar_s = vbar;
+}
+
+/*
+ * Same rationale as omap3_cpu_set_vbar(), for the monitor-mode vector
+ * base: MLO issues an SMC instruction expecting MVBAR+0x08 to hold a
+ * working handler, and the boot ROM's own mcr2-based MVBAR setup was
+ * NOP'd out (see omap3_boot.c's boot ROM stub) since QEMU's cortex-a8
+ * never decodes that unconditional-coprocessor encoding.
+ */
+void omap3_cpu_set_mvbar(struct omap_mpu_state_s *s, uint32_t mvbar)
+{
+    s->cpu->env.cp15.mvbar = mvbar;
+}
+
+/*
  * SDMA (system DMA) controller: not wired up in this port (see the
  * s->drq comment in omap3_mpu_init() -- no peripheral in this tree
  * drives a DMA request line), so this is a stub that satisfies the
  * linker without emulating an actual DMA engine.
  */
+/*
+ * SDMA register space: not a real DMA engine (see omap3_dma4_init()
+ * below), but still needs *some* backing store -- MLO performs a
+ * write-then-read-back self-check on this target agent's registers as
+ * part of the generic TrustZone permission-unlock ritual bootloaders
+ * do for peripherals they're about to touch (whether or not they end
+ * up actually using DMA transfers). With nothing attached here at all,
+ * those writes went nowhere and the read-back came back wrong,
+ * deadlocking MLO's poll loop. A plain read/write register bank that
+ * echoes back whatever was written is enough to satisfy that.
+ */
+static uint64_t omap3_dma_stub_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint32_t *regs = opaque;
+    /*
+     * MLO also polls some of these registers for a hardware-set
+     * "ready"/"done" status bit that nothing ever writes (as opposed
+     * to the write-then-read-back self-checks above, where echoing the
+     * stored value back is already enough). Rather than guess which
+     * specific bits in which specific untouched register those are,
+     * report all-ones for anything that was never explicitly written:
+     * it trivially satisfies any "wait for bit N" poll without
+     * disturbing the echo behavior real writes rely on.
+     */
+    return regs[addr / 4] ?: 0xffffffff;
+}
+
+static void omap3_dma_stub_write(void *opaque, hwaddr addr,
+                                 uint64_t value, unsigned size)
+{
+    uint32_t *regs = opaque;
+    regs[addr / 4] = value;
+}
+
+static const MemoryRegionOps omap3_dma_stub_ops = {
+    .read = omap3_dma_stub_read,
+    .write = omap3_dma_stub_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 struct soc_dma_s *omap3_dma4_init(struct omap_target_agent_s *ta,
                                   struct omap_mpu_state_s *mpu,
                                   qemu_irq *irqs, int chans,
                                   omap_clk iclk, omap_clk fclk)
 {
+    MemoryRegion *iomem = g_new0(MemoryRegion, 1);
+    hwaddr size = omap_l4_region_size(ta, 0);
+    uint32_t *regs = g_malloc0(size);
+
+    memory_region_init_io(iomem, NULL, &omap3_dma_stub_ops, regs,
+                          "omap3_sdma_stub", size);
+    omap_l4_attach(ta, 0, iomem);
+
     return soc_dma_init(chans);
 }
 
@@ -1278,7 +1359,7 @@ static const struct omap_l4_agent_info_s omap3_l4_agent_info[L4A_COUNT] = {
     {L4A_MCSPI4,     L4ID_MCSPI4,    2},
     /* TODO: SR1 */
     /* TODO: SR2 */
-    {L4A_SDMA,       L4ID_SDMA,      2},
+    {L4A_SDMA,       L4ID_SDMA,      2, 1},
     {L4A_CM,         L4ID_CM_A,      3},
     {L4A_SCM,        L4ID_SCM,       2},
     {L4A_TAP,        L4ID_TAP,       2},
@@ -3752,7 +3833,20 @@ static void omap3_scm_write8(void *opaque, hwaddr addr,
     switch (addr) {
         case 0x000 ... 0x02f: s->interface[addr] = value; break;
         case 0x030 ... 0x26f: s->padconfs[addr-0x30] = value; break;
-        case 0x270 ... 0x5ff: temp = (uint8_t *)s->general; temp[addr-0x270] = value; break;
+        case 0x270 ... 0x5ff:
+            temp = (uint8_t *)s->general;
+            temp[addr-0x270] = value;
+            if (addr == 0x584) {
+                /*
+                 * MLO writes config bits here then polls bit 5 for a
+                 * ready ack (PBIAS/IO-cell calibration?) that real
+                 * hardware would eventually set itself; we don't model
+                 * whatever analog settling this tracks, so just ack
+                 * immediately.
+                 */
+                temp[addr-0x270] |= 0x20;
+            }
+            break;
         case 0x600 ... 0x9ff: s->mem_wkup[addr-0x600] = value; break;
         case 0xa00 ... 0xa5f: s->padconfs_wkup[addr-0xa00] = value; break;
         case 0xa60 ... 0xa7f: temp = (uint8_t *)s->general_wkup; temp[addr-0xa60] = value; break;
@@ -4147,7 +4241,12 @@ static void omap3_reset(void *opaque)
     int i;
 
     cpu_reset(CPU(s->cpu));
-    omap_dma_reset(s->dma);
+    /*
+     * omap_dma_reset() assumes the OMAP1-style struct omap_dma_s opaque
+     * data that the real OMAP1 DMA controller init sets up; s->dma here
+     * is only the linker-satisfying stub from omap3_dma4_init() (see its
+     * comment), so calling this would dereference a NULL opaque pointer.
+     */
     omap3_cm_reset(s->omap3_cm);
     omap3_prm_reset(s->omap3_prm);
     omap3_wdt_reset(s->omap3_mpu_wdt, OMAP3_MPU_WDT);
@@ -4212,9 +4311,9 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
 
     s->l4 = omap_l4_init(sysmem, OMAP3_L4_BASE, L4A_COUNT);
 
-    s->ih[0] = qdev_new(TYPE_OMAP_INTC);
-    omap_intc_set_fclk(OMAP_INTC(s->ih[0]), omap_findclk(s, "omap3_mpu_intc_fclk"));
-    omap_intc_set_iclk(OMAP_INTC(s->ih[0]), omap_findclk(s, "omap3_mpu_intc_iclk"));
+    s->ih[0] = qdev_new("omap2-intc");
+    omap_intc_set_fclk((OMAPIntcState *)s->ih[0], omap_findclk(s, "omap3_mpu_intc_fclk"));
+    omap_intc_set_iclk((OMAPIntcState *)s->ih[0], omap_findclk(s, "omap3_mpu_intc_iclk"));
     busdev = SYS_BUS_DEVICE(s->ih[0]);
     sysbus_realize_and_unref(busdev, &error_fatal);
     sysbus_connect_irq(busdev, 0,

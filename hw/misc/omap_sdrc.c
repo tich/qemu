@@ -43,6 +43,15 @@ static uint64_t omap_sdrc_read(void *opaque, hwaddr addr, unsigned size)
     case 0x00:	/* SDRC_REVISION */
         return 0x20;
 
+    case 0x04:	/* SDRC_STATUS */
+        /*
+         * Real MLO/X-loader polls bit 2 here waiting for the SDRAM
+         * controller to report ready; our DRAM MemoryRegion is already
+         * live from the moment omap3_mpu_init() creates it, so there's
+         * no real "not ready yet" state to model -- just report ready.
+         */
+        return 0x4;
+
     case 0x10:	/* SDRC_SYSCONFIG */
         return s->config;
 
