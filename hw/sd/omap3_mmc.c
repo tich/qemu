@@ -200,7 +200,7 @@ static void omap3_mmc_interrupts_update(OMAP3MMCState *s)
 static void omap3_mmc_fifolevel_update(OMAP3MMCState *host)
 {
     enum { ongoing, ready, aborted } state = ongoing;
-    
+
     if ((host->cmd & (1 << 21))) { /* DP */
         if (host->ddir) {
             TRACE2("receive, dma=%d, fifo_len=%d bytes",
@@ -370,6 +370,17 @@ static void omap3_mmc_command(OMAP3MMCState *s)
     if ((s->con & 2) && !cmd) { /* INIT and CMD0 */
         s->stat   |= STAT_CC;
         s->pstate &= 0xfffffffe;
+        /*
+         * This is the same real completion/interrupt source as the
+         * normal CMD0 path below (TRM: CC is bit 0 of MMCHS_IE/
+         * MMCHS_ISE) -- a driver that sends the required
+         * initialization-stream dummy CMD0 (CON.INIT=1) and then
+         * blocks on the interrupt for it, rather than polling STAT
+         * directly, would never see this completion without this
+         * call, hanging here permanently before ever reaching the
+         * real CMD0 this stream is supposed to precede.
+         */
+        omap3_mmc_interrupts_update(s);
         return;
     }
     
