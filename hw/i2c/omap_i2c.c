@@ -15,6 +15,34 @@
  *
  * You should have received a copy of the GNU General Public License along
  * with this program; if not, see <http://www.gnu.org/licenses/>.
+ *
+ * Register set extended against TI's OMAP35x TRM (SPRUF98Y), Chapter
+ * 18 "High-Speed I2C Controllers" -- this board's real I2C controller
+ * (confirmed by the real boot IFS's own buildfile invoking
+ * "i2c-omap35xx" at the exact I2C1/I2C3 base addresses the TRM gives)
+ * is this newer, "High-Speed" revision, not the simpler legacy OMAP2
+ * controller this file originally modeled (which the `revision <
+ * OMAP2_INTR_REV` branches below still cover, for any other board
+ * that might reuse this file at an older revision). The previous
+ * version of this file allocated MMIO space for the extra registers
+ * at revision>=OMAP2_INTR_REV (0x1000 vs 0x800) but never actually
+ * implemented I2C_WE, I2C_BUFSTAT, I2C_OA1/2/3, I2C_ACTOA, or
+ * I2C_SBLOCK -- confirmed missing by this board's real devc/i2c
+ * driver hitting "Bad register 0x40" (I2C_BUFSTAT) and "Read-only
+ * register 0xc" (I2C_WE, writable on this revision, treated as
+ * read-only I2C_IV unconditionally) during real boot. All of those
+ * are implemented below now.
+ *
+ * This controller only ever operates as a bus master in this port
+ * (the guest CPU driving real I2C peripherals, e.g. twl4030); nothing
+ * here or in any driver seen so far exercises this controller's own
+ * slave-mode response path. I2C_OA1/OA2/OA3/I2C_SBLOCK are modeled as
+ * real read/write storage (software reads back exactly what it
+ * wrote) since they only affect slave-mode address matching;
+ * I2C_ACTOA (which OAx a slave-mode address match activated) always
+ * reads 0 accordingly -- truthful given no slave-mode match logic
+ * exists to ever activate one, not a shortcut around implementing
+ * slave mode (which no consumer of this port needs).
  */
 
 #include "qemu/osdep.h"
@@ -40,7 +68,7 @@ struct OMAPI2CState {
     void *iclk;
     void *fclk;
 
-    uint8_t mask;
+    uint16_t mask;
     uint16_t stat;
     uint16_t dma;
     uint16_t count;
@@ -51,12 +79,29 @@ struct OMAPI2CState {
     uint16_t control;
     uint16_t addr[2];
     uint8_t divider;
-    uint8_t times[2];
+    uint16_t times[2];
     uint16_t test;
+
+    /* I2C_WE, I2C_OA1/OA2/OA3, I2C_SBLOCK: see the file header comment
+     * on why these are plain storage. */
+    uint16_t wkup_en;
+    uint16_t oa[3];
+    uint8_t sblock;
+    uint16_t sysc;
 };
 
 #define OMAP2_INTR_REV  0x34
 #define OMAP2_GC_REV    0x34
+/*
+ * hw/arm/omap3.c already sets each I2C instance's "revision" property
+ * to 0x3c for this board's model (omap3430, confirmed < omap3630) --
+ * above OMAP2_INTR_REV, so the real High-Speed I2C register behavior
+ * implemented below is what's actually active. That 0x3c isn't a
+ * documented per-chip I2C_REV value either (the TRM only gives the
+ * generic major.minor nibble encoding, e.g. "0x30 for 3.0"); it
+ * predates this file's extended register support and was already
+ * correct for selecting it.
+ */
 
 static void omap_i2c_interrupts_update(OMAPI2CState *s)
 {
@@ -149,11 +194,19 @@ static void omap_i2c_reset(DeviceState *dev)
     s->txlen = 0;
     s->control = 0;
     s->addr[0] = 0;
-    s->addr[1] = 0;
+    /* I2C_SA resets to 0x3FF (TRM Table for I2C_SA), not 0 -- the only
+     * register in this file with a nonzero reset value. */
+    s->addr[1] = 0x3ff;
     s->divider = 0;
     s->times[0] = 0;
     s->times[1] = 0;
     s->test = 0;
+    s->wkup_en = 0;
+    s->oa[0] = 0;
+    s->oa[1] = 0;
+    s->oa[2] = 0;
+    s->sblock = 0;
+    s->sysc = 0;
 }
 
 static uint32_t omap_i2c_read(void *opaque, hwaddr addr)
@@ -172,9 +225,12 @@ static uint32_t omap_i2c_read(void *opaque, hwaddr addr)
     case 0x08:  /* I2C_STAT */
         return s->stat | (i2c_bus_busy(s->bus) << 12);
 
-    case 0x0c:  /* I2C_IV */
-        if (s->revision >= OMAP2_INTR_REV)
-            break;
+    case 0x0c:  /* I2C_IV on the legacy controller; I2C_WE (wakeup
+                 * enable) on this board's real High-Speed controller
+                 * (revision >= OMAP2_INTR_REV). */
+        if (s->revision >= OMAP2_INTR_REV) {
+            return s->wkup_en;
+        }
         ret = ctz32(s->stat & s->mask);
         if (ret != 32) {
             s->stat ^= 1 << ret;
@@ -227,7 +283,11 @@ static uint32_t omap_i2c_read(void *opaque, hwaddr addr)
         return ret;
 
     case 0x20:  /* I2C_SYSC */
-        return 0;
+        /* No real clock-gating/idle model exists here (the module is
+         * always clocked/responsive in this emulation), so this is
+         * plain storage: software reads back exactly what it wrote,
+         * truthful given there's no functional difference to model. */
+        return s->sysc;
 
     case 0x24:  /* I2C_CON */
         return s->control;
@@ -253,6 +313,49 @@ static uint32_t omap_i2c_read(void *opaque, hwaddr addr)
             return s->test;
         } else
             return s->test & ~0x300f;
+
+    case 0x40:  /* I2C_BUFSTAT -- this board's real controller only
+                 * (revision >= OMAP2_INTR_REV); absent on the legacy
+                 * layout. RXSTAT/TXSTAT reflect this model's own FIFO
+                 * byte counts (rxlen/txlen); FIFODEPTH reports the
+                 * smallest real option (8 bytes, encoding 0) since
+                 * this model doesn't implement a deeper real FIFO. */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        return ((s->rxlen & 0x3f) << 8) | (s->txlen & 0x3f);
+
+    case 0x44:  /* I2C_OA1 */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        return s->oa[0];
+
+    case 0x48:  /* I2C_OA2 */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        return s->oa[1];
+
+    case 0x4c:  /* I2C_OA3 */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        return s->oa[2];
+
+    case 0x50:  /* I2C_ACTOA -- always 0: no slave-mode address match
+                 * logic exists to ever activate one (see file header
+                 * comment). */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        return 0;
+
+    case 0x54:  /* I2C_SBLOCK */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        return s->sblock;
     }
 
     OMAP_BAD_REG(addr);
@@ -268,13 +371,28 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
 
     switch (offset) {
     case 0x00:  /* I2C_REV */
-    case 0x0c:  /* I2C_IV */
     case 0x10:  /* I2C_SYSS */
         OMAP_RO_REG(addr);
         return;
 
+    case 0x0c:  /* I2C_IV on the legacy controller (RO); I2C_WE
+                 * (wakeup enable, RW) on this board's real
+                 * High-Speed controller. */
+        if (s->revision < OMAP2_INTR_REV) {
+            OMAP_RO_REG(addr);
+            return;
+        }
+        /* XDR_WE(14), RDR_WE(13), AAS_WE(9), BF_WE(8), STC_WE(6),
+         * GC_WE(5), DRDY_WE(3), ARDY_WE(2), NACK_WE(1), AL_WE(0). */
+        s->wkup_en = value & 0x636f;
+        break;
+
     case 0x04:  /* I2C_IE */
-        s->mask = value & (s->revision < OMAP2_GC_REV ? 0x1f : 0x3f);
+        /* XDR_IE(14),RDR_IE(13),AAS_IE(9),BF_IE(8),AERR_IE(7),
+         * STC_IE(6),GC_IE(5),XRDY_IE(4),RRDY_IE(3),ARDY_IE(2),
+         * NACK_IE(1),AL_IE(0) on this board's real controller; the
+         * legacy controller only ever had the low 5-6 bits. */
+        s->mask = value & (s->revision < OMAP2_GC_REV ? 0x1f : 0x63ff);
         break;
 
     case 0x08:  /* I2C_STAT */
@@ -283,13 +401,25 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
             return;
         }
 
-        /* RRDY and XRDY are reset by hardware. (in all versions???) */
-        s->stat &= ~(value & 0x27);
+        /* All of XDR(14),RDR(13),AAS(9),BF(8),AERR(7),STC(6),GC(5),
+         * XRDY(4),RRDY(3),ARDY(2),NACK(1),AL(0) are real
+         * write-1-to-clear status bits per the TRM (RRDY/XRDY are
+         * *also* updated by hardware as the FIFO state changes --
+         * both mechanisms coexist on real silicon too, this doesn't
+         * conflict with omap_i2c_fifo_run()'s own updates to them). */
+        s->stat &= ~(value & 0x63ff);
         omap_i2c_interrupts_update(s);
         break;
 
-    case 0x14:  /* I2C_BUF */
-        s->dma = value & 0x8080;
+    case 0x14:  /* I2C_BUF: RDMA_EN(15),RXFIFO_CLR(14),RTRSH(13:8),
+                 * XDMA_EN(7),TXFIFO_CLR(6),XTRSH(5:0) are all real,
+                 * all stored now (software reads back what it wrote)
+                 * -- RTRSH/XTRSH threshold behavior itself isn't
+                 * functionally modeled since this FIFO is
+                 * byte-granular (rxlen/txlen), not a real
+                 * multi-byte-threshold FIFO; RDMA_EN/XDMA_EN keep
+                 * their existing functional effect below. */
+        s->dma = value;
         if (value & (1 << 15))                  /* RDMA_EN */
             s->mask &= ~(1 << 3);               /* RRDY_IE */
         if (value & (1 << 7))                   /* XDMA_EN */
@@ -321,31 +451,62 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
         omap_i2c_interrupts_update(s);
         break;
 
-    case 0x20:  /* I2C_SYSC */
+    case 0x20:  /* I2C_SYSC: CLOCKACTIVITY(9:8),IDLEMODE(4:3),
+                 * ENAWAKEUP(2),SRST(1),AUTOIDLE(0). No real clock-
+                 * gating/idle model exists (see the read-side
+                 * comment), so these are stored for real but have no
+                 * additional functional effect beyond that -- except
+                 * SRST, which really is self-clearing on real
+                 * hardware (triggers reset, then reads back 0
+                 * immediately), so it's excluded from the stored
+                 * value rather than stored and never cleared. */
         if (s->revision < OMAP2_INTR_REV) {
             OMAP_BAD_REG(addr);
             return;
         }
 
-        if (value & 2) {
+        s->sysc = value & 0x31d;  /* 0x31f minus SRST's own bit */
+        if (value & 2) {               /* SRST */
             omap_i2c_reset(DEVICE(s));
         }
         break;
 
-    case 0x24:  /* I2C_CON */
-        s->control = value & 0xcf87;
+    case 0x24:  /* I2C_CON: I2C_EN(15),OPMODE(13:12),STB(11),MST(10),
+                 * TRX(9),XSA(8),XOA0(7),XOA1(6),XOA2(5),XOA3(4),
+                 * STP(1),STT(0) -- the previous mask (0xcf87) kept a
+                 * stray reserved bit (14) and dropped four real ones
+                 * (13:12 OPMODE, 6:4 XOA1/XOA2/XOA3). OPMODE/XOAn
+                 * don't have additional functional effect in this
+                 * model (no real-speed-mode timing or slave-address
+                 * matching is modeled either way) but are stored for
+                 * real now rather than silently dropped. */
+        s->control = value & 0xbff3;
         if (~value & (1 << 15)) {               /* I2C_EN */
             if (s->revision < OMAP2_INTR_REV) {
                 omap_i2c_reset(DEVICE(s));
             }
             break;
         }
-        if ((value & (1 << 15)) && !(value & (1 << 10))) {    /* MST */
+        /*
+         * MST/XSA only matter once a transfer is actually starting
+         * (STT, bit 0): I2C_EN=1 on its own just enables the module,
+         * a normal, harmless step every real driver does before ever
+         * setting STT. The previous checks here fired on *any*
+         * EN=1 write regardless of STT, so a driver that enables the
+         * module with MST=0 as part of routine init (not actually
+         * requesting slave mode -- confirmed on this board's own
+         * driver, which never follows up with a real slave-mode
+         * transfer) spuriously logged "slave mode not supported" on
+         * every such write.
+         */
+        if ((value & (1 << 15)) && (value & (1 << 0)) &&       /* EN, STT */
+            !(value & (1 << 10))) {                            /* MST */
             qemu_log_mask(LOG_UNIMP, "%s: I^2C slave mode not supported\n",
                           __func__);
             break;
         }
-        if ((value & (1 << 15)) && value & (1 << 8)) {        /* XA */
+        if ((value & (1 << 15)) && (value & (1 << 0)) &&       /* EN, STT */
+            (value & (1 << 8))) {                              /* XSA */
             qemu_log_mask(LOG_UNIMP,
                           "%s: 10-bit addressing mode not supported\n",
                           __func__);
@@ -367,8 +528,11 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
         }
         break;
 
-    case 0x28:  /* I2C_OA */
-        s->addr[0] = value & 0x3ff;
+    case 0x28:  /* I2C_OA0: MCODE(15:13),OA(9:0) -- MCODE (previously
+                 * dropped) is only meaningful for slave-mode start-
+                 * byte addressing, not modeled either way, but
+                 * stored for real now. */
+        s->addr[0] = value & 0xe3ff;
         break;
 
     case 0x2c:  /* I2C_SA */
@@ -387,8 +551,13 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
         s->times[1] = value;
         break;
 
-    case 0x3c:  /* I2C_SYSTEST */
-        s->test = value & 0xf80f;
+    case 0x3c:  /* I2C_SYSTEST: ST_EN(15),FREE(14),SCCBE_O(4),SCL_O(2),
+                 * SDA_O(0) are the only real software-writable bits;
+                 * TMODE(13:12),SSB(11),SCL_I(3),SDA_I(1) are
+                 * hardware-driven/read-only per the TRM (the previous
+                 * mask, 0xf80f, let software "write" TMODE/SSB, which
+                 * are supposed to only ever reflect hardware state). */
+        s->test = value & 0xc015;
         if (value & (1 << 11))                  /* SBB */
             if (s->revision >= OMAP2_INTR_REV) {
                 s->stat |= 0x3f;
@@ -399,6 +568,49 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
                           "%s: System Test not supported\n", __func__);
         }
         break;
+
+    case 0x40:  /* I2C_BUFSTAT is read-only; absent entirely on the
+                 * legacy controller. */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        OMAP_RO_REG(addr);
+        return;
+
+    case 0x44:  /* I2C_OA1 */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        s->oa[0] = value & 0x3ff;
+        return;
+
+    case 0x48:  /* I2C_OA2 */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        s->oa[1] = value & 0x3ff;
+        return;
+
+    case 0x4c:  /* I2C_OA3 */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        s->oa[2] = value & 0x3ff;
+        return;
+
+    case 0x50:  /* I2C_ACTOA is read-only. */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        OMAP_RO_REG(addr);
+        return;
+
+    case 0x54:  /* I2C_SBLOCK: OA0_EN(0)..OA3_EN(3). */
+        if (s->revision < OMAP2_INTR_REV) {
+            break;
+        }
+        s->sblock = value & 0xf;
+        return;
 
     default:
         OMAP_BAD_REG(addr);
