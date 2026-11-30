@@ -137,64 +137,35 @@ void omap3_cpu_set_mvbar(struct omap_mpu_state_s *s, uint32_t mvbar)
 }
 
 /*
- * SDMA (system DMA) controller: not wired up in this port (see the
- * s->drq comment in omap3_mpu_init() -- no peripheral in this tree
- * drives a DMA request line), so this is a stub that satisfies the
- * linker without emulating an actual DMA engine.
+ * SDMA (system DMA) controller: a real channel engine, implemented in
+ * hw/dma/omap_dma4.c (TYPE_OMAP3_SDMA == "omap3_sdma"), not the
+ * soc_dma_s framework omap_dma4_init()'s signature was originally
+ * written against (that framework's timer-driven per-channel
+ * transfer_fn/setup_fn model doesn't fit how this port's one real DMA
+ * consumer -- hw/sd/omap3_mmc.c -- signals its DRQ lines: once per
+ * whole block becoming ready in its FIFO, not once per element). This
+ * function still returns a bare struct soc_dma_s (and still maps it
+ * into the L4 target agent's own window via the omap_l4_attach() the
+ * real device's realize() performs) purely so omap_mpu_state_s's
+ * existing s->dma field and the soc_dma_port_add_mem() calls right
+ * after this returns in omap3_mpu_init() keep compiling; the real
+ * device is reachable via the new s->sdma field, set below.
  */
-/*
- * SDMA register space: not a real DMA engine (see omap3_dma4_init()
- * below), but still needs *some* backing store -- MLO performs a
- * write-then-read-back self-check on this target agent's registers as
- * part of the generic TrustZone permission-unlock ritual bootloaders
- * do for peripherals they're about to touch (whether or not they end
- * up actually using DMA transfers). With nothing attached here at all,
- * those writes went nowhere and the read-back came back wrong,
- * deadlocking MLO's poll loop. A plain read/write register bank that
- * echoes back whatever was written is enough to satisfy that.
- */
-static uint64_t omap3_dma_stub_read(void *opaque, hwaddr addr, unsigned size)
-{
-    uint32_t *regs = opaque;
-    /*
-     * MLO also polls some of these registers for a hardware-set
-     * "ready"/"done" status bit that nothing ever writes (as opposed
-     * to the write-then-read-back self-checks above, where echoing the
-     * stored value back is already enough). Rather than guess which
-     * specific bits in which specific untouched register those are,
-     * report all-ones for anything that was never explicitly written:
-     * it trivially satisfies any "wait for bit N" poll without
-     * disturbing the echo behavior real writes rely on.
-     */
-    return regs[addr / 4] ?: 0xffffffff;
-}
-
-static void omap3_dma_stub_write(void *opaque, hwaddr addr,
-                                 uint64_t value, unsigned size)
-{
-    uint32_t *regs = opaque;
-    regs[addr / 4] = value;
-}
-
-static const MemoryRegionOps omap3_dma_stub_ops = {
-    .read = omap3_dma_stub_read,
-    .write = omap3_dma_stub_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
-
 struct soc_dma_s *omap3_dma4_init(struct omap_target_agent_s *ta,
                                   struct omap_mpu_state_s *mpu,
                                   qemu_irq *irqs, int chans,
                                   omap_clk iclk, omap_clk fclk)
 {
-    MemoryRegion *iomem = g_new0(MemoryRegion, 1);
-    hwaddr size = omap_l4_region_size(ta, 0);
-    uint32_t *regs = g_malloc0(size);
+    DeviceState *dev = qdev_new("omap3_sdma");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    int i;
 
-    memory_region_init_io(iomem, NULL, &omap3_dma_stub_ops, regs,
-                          "omap3_sdma_stub", size);
-    omap_l4_attach(ta, 0, iomem);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    for (i = 0; i < 4; i++) {
+        sysbus_connect_irq(sbd, i, irqs[i]);
+    }
+    omap_l4_attach(ta, 0, sysbus_mmio_get_region(sbd, 0));
+    mpu->sdma = dev;
 
     return soc_dma_init(chans);
 }
@@ -1334,61 +1305,61 @@ typedef enum {
 
 static const struct omap_l4_agent_info_s omap3_l4_agent_info[L4A_COUNT] = {
     /* L4-Core Agents */
-    {L4A_DSS,        L4ID_DSI,       6},
+    {L4A_DSS,        L4ID_DSI,       6, 5},
     /* TODO: Camera */
-    {L4A_USBHS_OTG,  L4ID_HSUSBOTG,  2},
-    {L4A_USBHS_HOST, L4ID_USBHOST,   4},
-    {L4A_USBHS_TLL,  L4ID_USBTLL,    2},
-    {L4A_UART1,      L4ID_UART1,     2},
-    {L4A_UART2,      L4ID_UART2,     2},
-    {L4A_I2C1,       L4ID_I2C1,      2},
-    {L4A_I2C2,       L4ID_I2C2,      2},
-    {L4A_I2C3,       L4ID_I2C3,      2},
+    {L4A_USBHS_OTG,  L4ID_HSUSBOTG,  2, 1},
+    {L4A_USBHS_HOST, L4ID_USBHOST,   4, 3},
+    {L4A_USBHS_TLL,  L4ID_USBTLL,    2, 1},
+    {L4A_UART1,      L4ID_UART1,     2, 1},
+    {L4A_UART2,      L4ID_UART2,     2, 1},
+    {L4A_I2C1,       L4ID_I2C1,      2, 1},
+    {L4A_I2C2,       L4ID_I2C2,      2, 1},
+    {L4A_I2C3,       L4ID_I2C3,      2, 1},
     /* TODO: McBSP1 */
     /* TODO: McBSP5 */
-    {L4A_GPTIMER10,  L4ID_GPTIMER10, 2},
-    {L4A_GPTIMER11,  L4ID_GPTIMER11, 2},
-    {L4A_MCSPI1,     L4ID_MCSPI1,    2},
-    {L4A_MCSPI2,     L4ID_MCSPI2,    2},
-    {L4A_MMC1,       L4ID_MMCSDIO1,  2},
-    {L4A_MMC2,       L4ID_MMCSDIO2,  2},
-    {L4A_MMC3,       L4ID_MMCSDIO3,  2},
+    {L4A_GPTIMER10,  L4ID_GPTIMER10, 2, 1},
+    {L4A_GPTIMER11,  L4ID_GPTIMER11, 2, 1},
+    {L4A_MCSPI1,     L4ID_MCSPI1,    2, 1},
+    {L4A_MCSPI2,     L4ID_MCSPI2,    2, 1},
+    {L4A_MMC1,       L4ID_MMCSDIO1,  2, 1},
+    {L4A_MMC2,       L4ID_MMCSDIO2,  2, 1},
+    {L4A_MMC3,       L4ID_MMCSDIO3,  2, 1},
     /* TODO: HDQ/1-Wire */
     /* TODO: Mailbox */
-    {L4A_MCSPI3,     L4ID_MCSPI3,    2},
-    {L4A_MCSPI4,     L4ID_MCSPI4,    2},
+    {L4A_MCSPI3,     L4ID_MCSPI3,    2, 1},
+    {L4A_MCSPI4,     L4ID_MCSPI4,    2, 1},
     /* TODO: SR1 */
     /* TODO: SR2 */
     {L4A_SDMA,       L4ID_SDMA,      2, 1},
-    {L4A_CM,         L4ID_CM_A,      3},
-    {L4A_SCM,        L4ID_SCM,       2},
-    {L4A_TAP,        L4ID_TAP,       2},
+    {L4A_CM,         L4ID_CM_A,      3, 2},
+    {L4A_SCM,        L4ID_SCM,       2, 1},
+    {L4A_TAP,        L4ID_TAP,       2, 1},
     /* L4-Wakeup Agents */
-    {L4A_GPTIMER12,  L4ID_GPTIMER12, 2},
-    {L4A_PRM,        L4ID_PRM_A,     3},
-    {L4A_GPIO1,      L4ID_GPIO1,     2},
-    {L4A_WDTIMER2,   L4ID_WDTIMER2,  2},
-    {L4A_GPTIMER1,   L4ID_GPTIMER1,  2},
-    {L4A_32KTIMER,   L4ID_32KTIMER,  2},
+    {L4A_GPTIMER12,  L4ID_GPTIMER12, 2, 1},
+    {L4A_PRM,        L4ID_PRM_A,     3, 2},
+    {L4A_GPIO1,      L4ID_GPIO1,     2, 1},
+    {L4A_WDTIMER2,   L4ID_WDTIMER2,  2, 1},
+    {L4A_GPTIMER1,   L4ID_GPTIMER1,  2, 1},
+    {L4A_32KTIMER,   L4ID_32KTIMER,  2, 1},
     /* L4-Per Agents */
-    {L4A_UART3,      L4ID_UART3,     2},
-    {L4A_UART4,      L4ID_UART4,     2},
+    {L4A_UART3,      L4ID_UART3,     2, 1},
+    {L4A_UART4,      L4ID_UART4,     2, 1},
     /* TODO: McBSP2 */
     /* TODO: McBSP3 */
     /* TODO: McBSP4 */
-    {L4A_GPTIMER2,   L4ID_GPTIMER2,  2},
-    {L4A_GPTIMER3,   L4ID_GPTIMER3,  2},
-    {L4A_GPTIMER4,   L4ID_GPTIMER4,  2},
-    {L4A_GPTIMER5,   L4ID_GPTIMER5,  2},
-    {L4A_GPTIMER6,   L4ID_GPTIMER6,  2},
-    {L4A_GPTIMER7,   L4ID_GPTIMER7,  2},
-    {L4A_GPTIMER8,   L4ID_GPTIMER8,  2},
-    {L4A_GPTIMER9,   L4ID_GPTIMER9,  2},
-    {L4A_GPIO2,      L4ID_GPIO2,     2},
-    {L4A_GPIO3,      L4ID_GPIO3,     2},
-    {L4A_GPIO4,      L4ID_GPIO4,     2},
-    {L4A_GPIO5,      L4ID_GPIO5,     2},
-    {L4A_GPIO6,      L4ID_GPIO6,     2},
+    {L4A_GPTIMER2,   L4ID_GPTIMER2,  2, 1},
+    {L4A_GPTIMER3,   L4ID_GPTIMER3,  2, 1},
+    {L4A_GPTIMER4,   L4ID_GPTIMER4,  2, 1},
+    {L4A_GPTIMER5,   L4ID_GPTIMER5,  2, 1},
+    {L4A_GPTIMER6,   L4ID_GPTIMER6,  2, 1},
+    {L4A_GPTIMER7,   L4ID_GPTIMER7,  2, 1},
+    {L4A_GPTIMER8,   L4ID_GPTIMER8,  2, 1},
+    {L4A_GPTIMER9,   L4ID_GPTIMER9,  2, 1},
+    {L4A_GPIO2,      L4ID_GPIO2,     2, 1},
+    {L4A_GPIO3,      L4ID_GPIO3,     2, 1},
+    {L4A_GPIO4,      L4ID_GPIO4,     2, 1},
+    {L4A_GPIO5,      L4ID_GPIO5,     2, 1},
+    {L4A_GPIO6,      L4ID_GPIO6,     2, 1},
     /* L4-Emu Agents */
     /* TODO: SDTI */
     /* TODO: ETB */
@@ -4485,10 +4456,12 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     omap_tap_init(omap3_l4ta_init(s->l4, L4A_TAP), s);
 
     /*
-     * DMA irq lines (s->drq[], per-peripheral DMA trigger outputs feeding
-     * the SDMA controller) from the 2014 source aren't wired up in this
-     * port -- MMC/I2C/UART all operate in interrupt/polling mode instead,
-     * which is adequate for boot + USB testing.
+     * s->drq[] (a flat per-sync-number DMA irq array) from the 2014
+     * source doesn't exist in this port -- peripherals instead connect
+     * directly to the real SDMA device's own per-sync GPIO-in lines via
+     * omap3_sdma_drq(). I2C/UART still run in interrupt/polling mode
+     * (adequate for boot + USB testing); MMC's DMA lines are wired up
+     * for real since MLO's own SD card reads use DMA mode.
      */
     s->omap3_mmc[0] = qdev_new("omap3_mmc");
     s->omap3_mmc[0]->id = g_strdup("mmc1");
@@ -4496,6 +4469,10 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     busdev = SYS_BUS_DEVICE(s->omap3_mmc[0]);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MMC1_IRQ));
+    sysbus_connect_irq(busdev, 1,
+                       omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC1_TX));
+    sysbus_connect_irq(busdev, 2,
+                       omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC1_RX));
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC1), 0));
     s->omap3_mmc[1] = qdev_new("omap3_mmc");
@@ -4504,6 +4481,10 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     busdev = SYS_BUS_DEVICE(s->omap3_mmc[1]);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MMC2_IRQ));
+    sysbus_connect_irq(busdev, 1,
+                       omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC2_TX));
+    sysbus_connect_irq(busdev, 2,
+                       omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC2_RX));
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC2), 0));
     s->omap3_mmc[2] = qdev_new("omap3_mmc");
@@ -4512,6 +4493,16 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     busdev = SYS_BUS_DEVICE(s->omap3_mmc[2]);
     sysbus_connect_irq(busdev, 0,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_MMC3_IRQ));
+    /*
+     * MMC3's real sync numbers (77/78) are beyond the 6-bit SYNC field
+     * our SDMA model decodes from CCR (see omap_dma4.c's header
+     * comment) -- wired up for structural consistency, but no CCR
+     * encoding can actually select them.
+     */
+    sysbus_connect_irq(busdev, 1,
+                       omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC3_TX));
+    sysbus_connect_irq(busdev, 2,
+                       omap3_sdma_drq(s->sdma, OMAP3XXX_DMA_MMC3_RX));
     sysbus_mmio_map(busdev, 0,
                     omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_MMC3), 0));
 

@@ -1,0 +1,532 @@
+/*
+ * TI OMAP3 System DMA (SDMA/DMA4) controller emulation.
+ *
+ * Register layout (REVISION, IRQSTATUS_Lx/IRQENABLE_Lx, SYSSTATUS,
+ * OCP_SYSCONFIG, CAPS_0/2/3/4, GCR, and the per-channel CCR/CLNK_CTRL/
+ * CICR/CSR/CSDP/CEN/CFN/CSSA/CDSA/CSEI/CSFI/CDEI/CDFI/CSAC/CDAC/CCEN/
+ * CCFN/COLOR block at 0x80 + channel*0x60) follows the TI OMAP3530 TRM's
+ * DMA4 chapter. This was never part of the 2014 qemu-linaro source (that
+ * target -- BeagleBoard -- never exercised real DMA transfers), so it's
+ * a from-scratch implementation rather than a port.
+ *
+ * Transfer model: this models "block/packet sync" peripheral transfers
+ * -- the real mode OMAP3's MMC/SD and similar FIFO-backed peripherals
+ * use -- where one DRQ (sync event) pulse transfers one whole frame
+ * (CEN elements) rather than a single element. That matches how
+ * hw/sd/omap3_mmc.c actually signals its DMA request lines (once per
+ * block becoming available in its FIFO, not once per word), which is
+ * the only real DMA consumer wired up in this port. A channel with
+ * SYNC==0 (no peripheral sync) instead runs its entire transfer
+ * immediately when enabled, matching auto/software-triggered transfers.
+ *
+ * Addressing modes (SRC_AMODE/DST_AMODE): constant (no increment),
+ * post-increment (address advances by the element size each element),
+ * and single/double-index (address additionally advances by the
+ * configured CSEI/CDEI each element and CSFI/CDFI each frame) are all
+ * implemented. 2D element/frame indexing beyond that (double-index
+ * mode's distinct per-axis stepping) is approximated by single-index
+ * handling, which is exact for the linear 1D transfers every consumer
+ * in this tree actually performs.
+ *
+ * Known limitation: CCR's SYNC field is modeled as 6 bits (bits[4:0]
+ * plus bit 23 as the 6th bit, a widely-referenced historical Linux
+ * omap-dma convention), covering sync numbers 0-63. That's enough for
+ * every sync source this port actually triggers (MMC1 TX/RX are 61/62),
+ * but OMAP3XXX_DMA_* in hw/arm/omap.h enumerates sync numbers up to 82
+ * for peripherals (e.g. MMC3, USB) nothing in this tree drives yet --
+ * if one of those is ever wired up, this encoding would need checking
+ * against the real TRM first.
+ */
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "hw/core/hw-error.h"
+#include "hw/core/irq.h"
+#include "hw/core/sysbus.h"
+#include "hw/arm/omap.h"
+#include "qapi/error.h"
+#include "system/address-spaces.h"
+#include "qemu/main-loop.h"
+
+#define TYPE_OMAP3_SDMA "omap3_sdma"
+#define OMAP3_SDMA(obj) OBJECT_CHECK(Omap3SDMAState, (obj), TYPE_OMAP3_SDMA)
+
+#define SDMA_NUM_CHANNELS 32
+#define SDMA_CHANNEL_BASE 0x80
+#define SDMA_CHANNEL_STRIDE 0x60
+#define SDMA_REGION_SIZE 0x1000
+
+#define CICR_TD_IE      (1 << 0)
+#define CICR_DROP_IE    (1 << 1)
+#define CICR_HALF_IE    (1 << 2)
+#define CICR_FRAME_IE   (1 << 5)
+#define CICR_LAST_IE    (1 << 6)
+#define CICR_BLOCK_IE   (1 << 7)
+#define CICR_MASK       0x000000e7
+
+#define CSR_TD          (1 << 0)
+#define CSR_DROP        (1 << 1)
+#define CSR_HALF        (1 << 2)
+#define CSR_FRAME       (1 << 5)
+#define CSR_LAST        (1 << 6)
+#define CSR_BLOCK       (1 << 7)
+#define CSR_SYNC        (1 << 8)
+#define CSR_MASK        0x000003e7
+
+#define CCR_ENABLE          (1 << 7)
+#define CCR_SYNC_LO_MASK    0x1f          /* bits[4:0] */
+#define CCR_SYNC_HI         (1 << 19)     /* sync bit 5 -- empirically
+                                           * confirmed against real MLO
+                                           * output: CCR=0x010c40be (bit19
+                                           * set, SYNC[4:0]=30) selects
+                                           * sync 62 (OMAP3XXX_DMA_MMC1_RX),
+                                           * which only works out to
+                                           * 30+32. The historical Linux
+                                           * omap-dma driver convention of
+                                           * bit 23 being the extension was
+                                           * wrong for this CCR layout. */
+#define CCR_SEL_SRC_DST_SYNC (1 << 24)
+#define CCR_SRC_AMODE_SHIFT 12
+#define CCR_SRC_AMODE_MASK  0x3
+#define CCR_DST_AMODE_SHIFT 14
+#define CCR_DST_AMODE_MASK  0x3
+#define CCR_MASK            0x03ffffff
+
+#define AMODE_CONSTANT      0
+#define AMODE_POST_INC      1
+#define AMODE_SINGLE_IDX    2
+#define AMODE_DOUBLE_IDX    3
+
+#define CSDP_DATA_TYPE_MASK 0x3
+#define CSDP_MASK           0x0000ffff
+
+typedef struct Omap3SDMAChannel {
+    uint32_t ccr;
+    uint32_t clnk_ctrl;
+    uint32_t cicr;
+    uint32_t csr;
+    uint32_t csdp;
+    uint32_t cen;
+    uint32_t cfn;
+    uint32_t cssa;
+    uint32_t cdsa;
+    uint32_t csei;
+    uint32_t csfi;
+    uint32_t cdei;
+    uint32_t cdfi;
+    uint32_t color;
+
+    /* Live transfer progress; CSAC/CDAC/CCEN/CCFN mirror these back. */
+    uint32_t cur_ssa;
+    uint32_t cur_dsa;
+    uint32_t frames_left;
+} Omap3SDMAChannel;
+
+typedef struct Omap3SDMAState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    qemu_irq irq[4];        /* IRQSTATUS_L0..L3 -> real interrupt lines */
+    qemu_irq *drq_in;       /* GPIO-in: one per possible sync number */
+    int num_drq;
+
+    uint32_t irqstatus[4];
+    uint32_t irqenable[4];
+    uint32_t sysconfig;
+    uint32_t gcr;
+
+    /*
+     * A DRQ pulse arrives synchronously from inside the triggering
+     * peripheral's own MMIO write handler (e.g. hw/sd/omap3_mmc.c's
+     * CMD-register write -> omap3_mmc_command() -> ... ->
+     * qemu_irq_raise(dma[1])). Actually performing the transfer right
+     * there would mean address_space_read()/write() re-entering that
+     * same peripheral's MemoryRegion mid-transaction, which QEMU's
+     * memory core blocks ("Blocked re-entrant IO"). Defer the real
+     * transfer to a bottom-half instead, so it runs after the
+     * triggering write's call stack has fully unwound.
+     */
+    QEMUBH *bh;
+    uint32_t pending_drq;   /* bitmap of channels with a queued transfer */
+
+    Omap3SDMAChannel ch[SDMA_NUM_CHANNELS];
+} Omap3SDMAState;
+
+static int omap3_sdma_channel_sync(const Omap3SDMAChannel *c)
+{
+    return (c->ccr & CCR_SYNC_LO_MASK) | ((c->ccr & CCR_SYNC_HI) ? 0x20 : 0);
+}
+
+static unsigned omap3_sdma_elem_size(const Omap3SDMAChannel *c)
+{
+    switch (c->csdp & CSDP_DATA_TYPE_MASK) {
+    case 0: return 1;
+    case 1: return 2;
+    default: return 4;
+    }
+}
+
+static void omap3_sdma_update_irq(Omap3SDMAState *s, int group)
+{
+    qemu_set_irq(s->irq[group],
+                 (s->irqstatus[group] & s->irqenable[group]) != 0);
+}
+
+static void omap3_sdma_complete(Omap3SDMAState *s, int num)
+{
+    Omap3SDMAChannel *c = &s->ch[num];
+
+    c->csr |= CSR_TD | CSR_BLOCK | CSR_FRAME | CSR_LAST;
+    c->ccr &= ~CCR_ENABLE;
+    if (c->cicr & (CICR_TD_IE | CICR_BLOCK_IE | CICR_FRAME_IE | CICR_LAST_IE)) {
+        s->irqstatus[0] |= (1 << num);
+        omap3_sdma_update_irq(s, 0);
+    }
+}
+
+/* Advance one address by one element according to its addressing mode. */
+static uint32_t omap3_sdma_step_addr(uint32_t addr, int amode,
+                                     unsigned elem_size, int32_t ei,
+                                     bool frame_boundary, int32_t fi)
+{
+    switch (amode) {
+    case AMODE_CONSTANT:
+        return addr;
+    case AMODE_POST_INC:
+        return addr + elem_size + (frame_boundary ? 0 : 0);
+    case AMODE_SINGLE_IDX:
+    case AMODE_DOUBLE_IDX:
+        addr += elem_size + ei;
+        if (frame_boundary) {
+            addr += fi;
+        }
+        return addr;
+    default:
+        return addr;
+    }
+}
+
+/* Transfer one whole frame (CEN elements) for channel num. */
+static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
+{
+    Omap3SDMAChannel *c = &s->ch[num];
+    unsigned elem_size = omap3_sdma_elem_size(c);
+    int src_amode = (c->ccr >> CCR_SRC_AMODE_SHIFT) & CCR_SRC_AMODE_MASK;
+    int dst_amode = (c->ccr >> CCR_DST_AMODE_SHIFT) & CCR_DST_AMODE_MASK;
+    uint32_t elements = c->cen ? c->cen : 1;
+    uint32_t i;
+
+    for (i = 0; i < elements; i++) {
+        uint8_t buf[4];
+
+        address_space_read(&address_space_memory, c->cur_ssa,
+                           MEMTXATTRS_UNSPECIFIED, buf, elem_size);
+        address_space_write(&address_space_memory, c->cur_dsa,
+                            MEMTXATTRS_UNSPECIFIED, buf, elem_size);
+
+        c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, elem_size,
+                                          (int16_t)c->csei, false, 0);
+        c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, elem_size,
+                                          (int16_t)c->cdei, false, 0);
+    }
+
+    c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, 0, 0,
+                                      true, (int16_t)c->csfi);
+    c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, 0, 0,
+                                      true, (int16_t)c->cdfi);
+
+    if (c->frames_left > 0) {
+        c->frames_left--;
+    }
+    if (c->frames_left == 0) {
+        omap3_sdma_complete(s, num);
+    } else {
+        c->csr |= CSR_FRAME;
+        if (c->cicr & CICR_FRAME_IE) {
+            s->irqstatus[0] |= (1 << num);
+            omap3_sdma_update_irq(s, 0);
+        }
+    }
+}
+
+static void omap3_sdma_channel_start(Omap3SDMAState *s, int num)
+{
+    Omap3SDMAChannel *c = &s->ch[num];
+
+    c->cur_ssa = c->cssa;
+    c->cur_dsa = c->cdsa;
+    c->frames_left = c->cfn ? c->cfn : 1;
+    c->csr = 0;
+
+    if (omap3_sdma_channel_sync(c) == 0) {
+        /* No peripheral sync: run the whole transfer immediately. */
+        while (c->frames_left > 0 && (c->ccr & CCR_ENABLE)) {
+            omap3_sdma_run_frame(s, num);
+        }
+    }
+    /* Otherwise wait for DRQ pulses, handled by omap3_sdma_drq_handler(). */
+}
+
+static void omap3_sdma_bh(void *opaque)
+{
+    Omap3SDMAState *s = opaque;
+    int ch;
+
+    for (ch = 0; ch < SDMA_NUM_CHANNELS; ch++) {
+        if (s->pending_drq & (1u << ch)) {
+            s->pending_drq &= ~(1u << ch);
+            if (s->ch[ch].ccr & CCR_ENABLE) {
+                omap3_sdma_run_frame(s, ch);
+            }
+        }
+    }
+}
+
+static void omap3_sdma_drq_handler(void *opaque, int line, int level)
+{
+    Omap3SDMAState *s = opaque;
+    int ch;
+
+    if (!level) {
+        return;
+    }
+
+    for (ch = 0; ch < SDMA_NUM_CHANNELS; ch++) {
+        Omap3SDMAChannel *c = &s->ch[ch];
+
+        if ((c->ccr & CCR_ENABLE) && omap3_sdma_channel_sync(c) == line) {
+            s->pending_drq |= (1u << ch);
+        }
+    }
+    if (s->pending_drq) {
+        qemu_bh_schedule(s->bh);
+    }
+}
+
+static uint64_t omap3_sdma_chan_read(Omap3SDMAState *s, int ch, hwaddr off)
+{
+    Omap3SDMAChannel *c = &s->ch[ch];
+
+    switch (off) {
+    case 0x00: return c->ccr;
+    case 0x04: return c->clnk_ctrl;
+    case 0x08: return c->cicr;
+    case 0x0c: return c->csr;
+    case 0x10: return c->csdp;
+    case 0x14: return c->cen;
+    case 0x18: return c->cfn;
+    case 0x1c: return c->cssa;
+    case 0x20: return c->cdsa;
+    case 0x24: return c->csei;
+    case 0x28: return c->csfi;
+    case 0x2c: return c->cdei;
+    case 0x30: return c->cdfi;
+    case 0x34: return c->cur_ssa;   /* CSAC */
+    case 0x38: return c->cur_dsa;   /* CDAC */
+    case 0x3c: return c->cen - (c->frames_left ? 1 : 0); /* CCEN, approx */
+    case 0x40: return c->cfn - c->frames_left;           /* CCFN, approx */
+    case 0x44: return c->color;
+    default:
+        qemu_log_mask(LOG_UNIMP, "%s: bad channel register 0x%02x\n",
+                      __func__, (int)off);
+        return 0;
+    }
+}
+
+static void omap3_sdma_chan_write(Omap3SDMAState *s, int ch, hwaddr off,
+                                  uint64_t value)
+{
+    Omap3SDMAChannel *c = &s->ch[ch];
+
+    switch (off) {
+    case 0x00: {
+        bool was_enabled = c->ccr & CCR_ENABLE;
+        c->ccr = value & CCR_MASK;
+        if (!was_enabled && (c->ccr & CCR_ENABLE)) {
+            omap3_sdma_channel_start(s, ch);
+        }
+        break;
+    }
+    case 0x04: c->clnk_ctrl = value & 0x8000ffff; break;
+    case 0x08: c->cicr = value & CICR_MASK; break;
+    case 0x0c: c->csr &= ~(value & CSR_MASK); break; /* write-1-to-clear */
+    case 0x10: c->csdp = value & CSDP_MASK; break;
+    case 0x14: c->cen = value & 0xffffff; break;
+    case 0x18: c->cfn = value & 0xffff; break;
+    case 0x1c: c->cssa = value; break;
+    case 0x20: c->cdsa = value; break;
+    case 0x24: c->csei = value & 0xffff; break;
+    case 0x28: c->csfi = value & 0xffff; break;
+    case 0x2c: c->cdei = value & 0xffff; break;
+    case 0x30: c->cdfi = value & 0xffff; break;
+    case 0x34: /* CSAC: read-only */
+    case 0x38: /* CDAC: read-only */
+    case 0x3c: /* CCEN: read-only */
+    case 0x40: /* CCFN: read-only */
+        break;
+    case 0x44: c->color = value; break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "%s: bad channel register 0x%02x\n",
+                      __func__, (int)off);
+        break;
+    }
+}
+
+static uint64_t omap3_sdma_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Omap3SDMAState *s = opaque;
+
+    if (addr >= SDMA_CHANNEL_BASE) {
+        hwaddr rel = addr - SDMA_CHANNEL_BASE;
+        int ch = rel / SDMA_CHANNEL_STRIDE;
+        hwaddr off = rel % SDMA_CHANNEL_STRIDE;
+
+        if (ch < SDMA_NUM_CHANNELS) {
+            return omap3_sdma_chan_read(s, ch, off);
+        }
+        qemu_log_mask(LOG_UNIMP, "%s: bad channel %d\n", __func__, ch);
+        return 0;
+    }
+
+    switch (addr) {
+    case 0x00: return 0x40;              /* REVISION */
+    case 0x08: return s->irqstatus[0];
+    case 0x0c: return s->irqstatus[1];
+    case 0x10: return s->irqstatus[2];
+    case 0x14: return s->irqstatus[3];
+    case 0x18: return s->irqenable[0];
+    case 0x1c: return s->irqenable[1];
+    case 0x20: return s->irqenable[2];
+    case 0x24: return s->irqenable[3];
+    case 0x28: return 1;                 /* SYSSTATUS: RESETDONE */
+    case 0x2c: return s->sysconfig;
+    case 0x64: return 0x00000117;        /* CAPS_0: best-effort */
+    case 0x6c: return 0;                 /* CAPS_2 */
+    case 0x70: return 0;                 /* CAPS_3 */
+    case 0x74: return 0;                 /* CAPS_4 */
+    case 0x78: return s->gcr;
+    default:
+        qemu_log_mask(LOG_UNIMP, "%s: bad register " OMAP_FMT_plx "\n",
+                      __func__, addr);
+        return 0;
+    }
+}
+
+static void omap3_sdma_write(void *opaque, hwaddr addr,
+                             uint64_t value, unsigned size)
+{
+    Omap3SDMAState *s = opaque;
+
+    if (addr >= SDMA_CHANNEL_BASE) {
+        hwaddr rel = addr - SDMA_CHANNEL_BASE;
+        int ch = rel / SDMA_CHANNEL_STRIDE;
+        hwaddr off = rel % SDMA_CHANNEL_STRIDE;
+
+        if (ch < SDMA_NUM_CHANNELS) {
+            omap3_sdma_chan_write(s, ch, off, value);
+            return;
+        }
+        qemu_log_mask(LOG_UNIMP, "%s: bad channel %d\n", __func__, ch);
+        return;
+    }
+
+    switch (addr) {
+    case 0x08: s->irqstatus[0] &= ~value; omap3_sdma_update_irq(s, 0); break;
+    case 0x0c: s->irqstatus[1] &= ~value; omap3_sdma_update_irq(s, 1); break;
+    case 0x10: s->irqstatus[2] &= ~value; omap3_sdma_update_irq(s, 2); break;
+    case 0x14: s->irqstatus[3] &= ~value; omap3_sdma_update_irq(s, 3); break;
+    case 0x18: s->irqenable[0] = value; omap3_sdma_update_irq(s, 0); break;
+    case 0x1c: s->irqenable[1] = value; omap3_sdma_update_irq(s, 1); break;
+    case 0x20: s->irqenable[2] = value; omap3_sdma_update_irq(s, 2); break;
+    case 0x24: s->irqenable[3] = value; omap3_sdma_update_irq(s, 3); break;
+    case 0x28: /* SYSSTATUS: read-only */ break;
+    case 0x2c:
+        s->sysconfig = value & 0x3;
+        if (value & 2) { /* SOFTRESET */
+            device_cold_reset(DEVICE(s));
+        }
+        break;
+    case 0x64: case 0x6c: case 0x70: case 0x74: /* CAPS: read-only */ break;
+    case 0x78: s->gcr = value; break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "%s: bad register " OMAP_FMT_plx "\n",
+                      __func__, addr);
+        break;
+    }
+}
+
+static const MemoryRegionOps omap3_sdma_ops = {
+    .read = omap3_sdma_read,
+    .write = omap3_sdma_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void omap3_sdma_reset(DeviceState *dev)
+{
+    Omap3SDMAState *s = OMAP3_SDMA(dev);
+    int i;
+
+    memset(s->ch, 0, sizeof(s->ch));
+    memset(s->irqstatus, 0, sizeof(s->irqstatus));
+    memset(s->irqenable, 0, sizeof(s->irqenable));
+    s->sysconfig = 0;
+    s->gcr = 0x00010001;
+    for (i = 0; i < 4; i++) {
+        qemu_set_irq(s->irq[i], 0);
+    }
+}
+
+static void omap3_sdma_realize(DeviceState *dev, Error **errp)
+{
+    Omap3SDMAState *s = OMAP3_SDMA(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        sysbus_init_irq(sbd, &s->irq[i]);
+    }
+    memory_region_init_io(&s->iomem, OBJECT(s), &omap3_sdma_ops, s,
+                          "omap3_sdma", SDMA_REGION_SIZE);
+    sysbus_init_mmio(sbd, &s->iomem);
+
+    s->num_drq = 96;
+    s->drq_in = g_new0(qemu_irq, s->num_drq);
+    qdev_init_gpio_in(dev, omap3_sdma_drq_handler, s->num_drq);
+    for (i = 0; i < s->num_drq; i++) {
+        s->drq_in[i] = qdev_get_gpio_in(dev, i);
+    }
+
+    s->bh = qemu_bh_new(omap3_sdma_bh, s);
+}
+
+static void omap3_sdma_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = omap3_sdma_realize;
+    device_class_set_legacy_reset(dc, omap3_sdma_reset);
+}
+
+static const TypeInfo omap3_sdma_info = {
+    .name = TYPE_OMAP3_SDMA,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(Omap3SDMAState),
+    .class_init = omap3_sdma_class_init,
+};
+
+static void omap3_sdma_register_types(void)
+{
+    type_register_static(&omap3_sdma_info);
+}
+
+type_init(omap3_sdma_register_types)
+
+qemu_irq omap3_sdma_drq(DeviceState *dma, int sync)
+{
+    Omap3SDMAState *s = OMAP3_SDMA(dma);
+
+    if (sync < 0 || sync >= s->num_drq) {
+        hw_error("%s: sync number %d out of range", __func__, sync);
+    }
+    return s->drq_in[sync];
+}

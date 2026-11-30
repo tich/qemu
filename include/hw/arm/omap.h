@@ -191,6 +191,9 @@ void omap_dma_reset(struct soc_dma_s *s);
 void omap3_cpu_set_vbar(struct omap_mpu_state_s *s, uint32_t vbar);
 void omap3_cpu_set_mvbar(struct omap_mpu_state_s *s, uint32_t mvbar);
 
+/* omap_dma4.c: real OMAP3 System DMA (SDMA) controller. */
+qemu_irq omap3_sdma_drq(DeviceState *dma, int sync);
+
 struct dma_irq_map {
     int ih;
     int intr;
@@ -409,6 +412,7 @@ struct omap_mpu_state_s {
     DeviceState *ih[2];
 
     struct soc_dma_s *dma;
+    DeviceState *sdma;
 
     struct omap_mpu_timer_s *timer[3];
     struct omap_watchdog_timer_s *wdt;
