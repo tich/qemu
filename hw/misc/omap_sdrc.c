@@ -17,15 +17,88 @@
  * SDRC only ever had one DLL, "DLLA", not two). Real MLO/X-loader also
  * writes several more offsets (0x08, 0x18-0x2c, 0x38-0x3c, 0xe4-0xec)
  * that are absent from Table 11-159's register summary entirely --
- * confirmed genuinely reserved on real silicon, not merely undocumented
- * by whichever secondary source this was written against before: every
- * register table in the TRM explicitly states "RESERVED: Write 0s for
- * future compatibility. Read returns 0" for its own reserved bit
- * ranges, which is exactly the real-hardware behavior for addresses
- * reserved at the whole-register level too. That's implemented below
- * as such (read 0, write ignored) rather than warned about, which is
- * the behaviorally correct modeling of reserved register space, not a
- * shortcut around it.
+ * all turned out to be real, documented registers on this board's
+ * actual SoC, not reserved space: TI's AM3505/AM3517, not plain
+ * OMAP3530 (identified via other evidence entirely -- see the
+ * L4ID_UART4_AM35XX comment in hw/arm/omap3.c and Emulation_QNX.md).
+ * SPRUF98Y, being the base-part TRM, doesn't document AM35x's added
+ * DDR2 memory controller capability (plain OMAP3530 only supports
+ * mDDR via an older PHY) -- which is exactly what these offsets are.
+ *
+ * Confirmed via a TI-authored processors.wiki.ti.com page ("Setting
+ * up AM35x SDRC registers", archived) giving absolute addresses --
+ * fetched and read directly, not taken on an earlier pass's
+ * relative-offset framing, after the user specifically asked for that
+ * verification -- and independently corroborated by real AM3517
+ * x-loader source (board/am3517evm/am3517evm.c's config_emif4_ddr(),
+ * via a googlesource.com mirror) and a 2009 U-Boot mailing-list patch
+ * ("AM3517: Add support for EMIF4") that gives AM3517's memory
+ * controller its own `CONFIG_EMIF4` build path, distinct from bare
+ * omap34xx's `CONFIG_SDRC`:
+ *   - 0x08: SDRAM_CONFIG (0x6D000008) -- written last in
+ *     config_emif4_ddr(), after everything else below
+ *   - 0x18/0x1c: SDRAM_TIM1 / SDRAM_TIM1_SHDW
+ *   - 0x20/0x24: SDRAM_TIM2 / SDRAM_TIM2_SHDW
+ *   - 0x28/0x2c: SDRAM_TIM3 / SDRAM_TIM3_SHDW
+ *   - 0x38: PWR_MGMT_CTRL (0x6D000038, confirmed directly on the wiki
+ *     page)
+ *   - 0x3c: PWR_MGMT_CTRL_SHDW -- inferred from the shadow-register-
+ *     immediately-follows-its-primary pattern every other shadow pair
+ *     here uses, not itself independently confirmed at this exact
+ *     offset
+ *   - 0xe4/0xe8: DDR_PHY_CTRL_1 / DDR_PHY_CTRL_1_SHDW (0x6D0000E4/E8)
+ *   - 0xec: DDR_PHY_CTRL_2 (0x6D0000EC)
+ * All _SHDW registers are software-maintained shadow copies (write
+ * the same value as the primary register; not hardware-enforced).
+ * x-loader's actual write order -- DDR_PHY_CTRL_1/_SHDW, DDR_PHY_CTRL_2,
+ * poll IODFT_TLGC and SDRAM_STS, then TIM1/_SHDW, TIM2/_SHDW,
+ * TIM3/_SHDW, PWR_MGMT_CTRL/_SHDW, SDRAM_RFCR/_SHDW, and SDRAM_CONFIG
+ * last -- matches the real MLO behavior already observed on this
+ * board (computed value to both 0xE4 and 0xE8, 0 to 0xEC) and
+ * confirms these offsets are consumed in this fixed sequence, not
+ * independently. SDRAM_RFCR from that sequence isn't modeled as a
+ * new register here: x-loader's own write order places it logically
+ * alongside the existing, already-documented-in-SPRUF98Y
+ * SDRC_RFR_CTRL_p (offset 0xA4+0x30*p), which this file already
+ * implements, rather than at a new offset of its own.
+ *
+ * The source wiki page is internally inconsistent about which
+ * *module* DDR_PHY_CTRL_1/_SHDW and IODFT_TLGC belong to -- its
+ * introduction calls the whole block "the AM35x SDRC module", but its
+ * VTP calibration section separately calls these three specifically
+ * "of EMIF module" (TI's EMIF is formally a different, newer
+ * memory-controller IP used on later chips like AM335x/OMAP4+ at a
+ * different base address entirely -- confirmed as a genuinely
+ * separate physical instance, not the same silicon, so this isn't
+ * that chip's EMIF). The U-Boot patch resolves this: AM3517's
+ * controller is architecturally an early EMIF4-style design that
+ * happens to reuse OMAP3530 SDRC's base address and several of its
+ * register names/offsets (SDRC_SYSCONFIG, SDRC_CS_CFG, etc. are still
+ * real and unchanged at their original offsets) while adding the
+ * EMIF4-style registers above in the gaps SPRUF98Y left reserved.
+ * Whichever name is "correct" doesn't change where these belong in
+ * this emulator: all the addresses above are absolute and fall
+ * squarely inside this file's own 0x6D000000-0x6D00FFFF region.
+ *
+ * Open question this raised, not yet resolved: IODFT_TLGC (confirmed
+ * on the same wiki page at 0x6D000060) is the *same* physical address
+ * this file has, since before any of this AM35x investigation,
+ * modeled as SDRC_DLLA_CTRL (a genuine, documented base-OMAP3530
+ * register at that offset per SPRUF98Y). Both are real registers (on
+ * their respective chip's documentation) that would use a similar
+ * "write a bit, poll for a status change" shape, and the DLLA_CTRL
+ * modeling has not caused any observed boot failure -- but that may
+ * mean it's coincidentally compatible enough for the one code path
+ * exercised so far, not that it's the correct register. Not changed
+ * here to avoid regressing a currently-working boot path on an
+ * unverified guess; flagged for the end-of-effort full TRM audit
+ * already planned in Emulation_QNX.md.
+ *
+ * None of the above is independently verified yet against AM35x's own
+ * primary-source TRM (SPRUGR0, large enough that a flat web fetch
+ * failed) for exact internal bit-field layouts -- modeled below as
+ * plain read/write storage (software reads back exactly what it
+ * wrote) rather than guessing at unconfirmed field boundaries.
  */
 #include "qemu/osdep.h"
 #include "hw/arm/omap.h"
@@ -46,6 +119,7 @@ struct omap_sdrc_s {
     MemoryRegion iomem;
 
     uint32_t sysconfig;
+    uint32_t sdram_config;
     uint32_t cs_cfg;
     uint32_t sharing;
     uint32_t err_addr;
@@ -53,6 +127,17 @@ struct omap_sdrc_s {
     uint32_t dlla_ctrl;
     uint32_t dlla_status;
     uint32_t power_reg;
+    uint32_t ddr_phy_ctrl1;
+    uint32_t ddr_phy_ctrl1_shdw;
+    uint32_t ddr_phy_ctrl2;
+    uint32_t sdram_tim1;
+    uint32_t sdram_tim1_shdw;
+    uint32_t sdram_tim2;
+    uint32_t sdram_tim2_shdw;
+    uint32_t sdram_tim3;
+    uint32_t sdram_tim3_shdw;
+    uint32_t pwr_mgmt_ctrl;
+    uint32_t pwr_mgmt_ctrl_shdw;
     OmapSdrcCS cs[SDRC_NUM_CS];
 };
 
@@ -73,6 +158,7 @@ void omap_sdrc_reset(struct omap_sdrc_s *s)
     int cs;
 
     s->sysconfig = SYSCONFIG_RESET_VAL;
+    s->sdram_config = 0;
     s->cs_cfg = 0x4;            /* CS1STARTHIGH reset = 0x4, rest 0 */
     s->sharing = 0;             /* SDRCTRISTATE/MUXCFG are copied from
                                   * the system control module at reset
@@ -85,6 +171,17 @@ void omap_sdrc_reset(struct omap_sdrc_s *s)
     s->dlla_ctrl = 0;
     s->dlla_status = 0;
     s->power_reg = 0x85;        /* SRFRONRESET=1, PWDENA=1, PAGEPOLICY=1 */
+    s->ddr_phy_ctrl1 = 0;
+    s->ddr_phy_ctrl1_shdw = 0;
+    s->ddr_phy_ctrl2 = 0;
+    s->sdram_tim1 = 0;
+    s->sdram_tim1_shdw = 0;
+    s->sdram_tim2 = 0;
+    s->sdram_tim2_shdw = 0;
+    s->sdram_tim3 = 0;
+    s->sdram_tim3_shdw = 0;
+    s->pwr_mgmt_ctrl = 0;
+    s->pwr_mgmt_ctrl_shdw = 0;
     for (cs = 0; cs < SDRC_NUM_CS; cs++) {
         s->cs[cs].mcfg = 0;
         s->cs[cs].mr = 0x24;    /* CASL=2, BL=4 */
@@ -163,6 +260,9 @@ static uint64_t omap_sdrc_read(void *opaque, hwaddr addr, unsigned size)
                 * state this model needs -- always report ready). */
         return 0x4;
 
+    case 0x08: /* SDRAM_CONFIG (AM35x-specific, see file header) */
+        return s->sdram_config;
+
     case 0x10: /* SDRC_SYSCONFIG */
         return s->sysconfig;
 
@@ -187,8 +287,36 @@ static uint64_t omap_sdrc_read(void *opaque, hwaddr addr, unsigned size)
     case 0x64: /* SDRC_DLLA_STATUS */
         return s->dlla_status;
 
+    case 0x18: /* SDRAM_TIM1 (AM35x-specific, see file header) */
+        return s->sdram_tim1;
+    case 0x1c: /* SDRAM_TIM1_SHDW (AM35x-specific) */
+        return s->sdram_tim1_shdw;
+    case 0x20: /* SDRAM_TIM2 (AM35x-specific) */
+        return s->sdram_tim2;
+    case 0x24: /* SDRAM_TIM2_SHDW (AM35x-specific) */
+        return s->sdram_tim2_shdw;
+    case 0x28: /* SDRAM_TIM3 (AM35x-specific) */
+        return s->sdram_tim3;
+    case 0x2c: /* SDRAM_TIM3_SHDW (AM35x-specific) */
+        return s->sdram_tim3_shdw;
+
+    case 0x38: /* PWR_MGMT_CTRL (AM35x-specific) */
+        return s->pwr_mgmt_ctrl;
+    case 0x3c: /* PWR_MGMT_CTRL_SHDW (AM35x-specific, inferred -- see
+                * file header's note on this one specifically) */
+        return s->pwr_mgmt_ctrl_shdw;
+
     case 0x70: /* SDRC_POWER_REG */
         return s->power_reg;
+
+    case 0xe4: /* DDR_PHY_CTRL_1 (AM35x-specific, see file header) */
+        return s->ddr_phy_ctrl1;
+
+    case 0xe8: /* DDR_PHY_CTRL_1_SHDW (AM35x-specific) */
+        return s->ddr_phy_ctrl1_shdw;
+
+    case 0xec: /* DDR_PHY_CTRL_2 (AM35x-specific) */
+        return s->ddr_phy_ctrl2;
     }
 
     if (addr < 0x10000) {
@@ -267,6 +395,10 @@ static void omap_sdrc_write(void *opaque, hwaddr addr,
          */
         return;
 
+    case 0x08: /* SDRAM_CONFIG (AM35x-specific, see file header) */
+        s->sdram_config = value;
+        return;
+
     case 0x10: /* SDRC_SYSCONFIG */
         if (((value >> SYSCONFIG_IDLEMODE_SHIFT) & SYSCONFIG_IDLEMODE_MASK)
             != 0x2) {
@@ -330,11 +462,49 @@ static void omap_sdrc_write(void *opaque, hwaddr addr,
         }
         break;
 
+    case 0x18: /* SDRAM_TIM1 (AM35x-specific, see file header) */
+        s->sdram_tim1 = value;
+        break;
+    case 0x1c: /* SDRAM_TIM1_SHDW (AM35x-specific) */
+        s->sdram_tim1_shdw = value;
+        break;
+    case 0x20: /* SDRAM_TIM2 (AM35x-specific) */
+        s->sdram_tim2 = value;
+        break;
+    case 0x24: /* SDRAM_TIM2_SHDW (AM35x-specific) */
+        s->sdram_tim2_shdw = value;
+        break;
+    case 0x28: /* SDRAM_TIM3 (AM35x-specific) */
+        s->sdram_tim3 = value;
+        break;
+    case 0x2c: /* SDRAM_TIM3_SHDW (AM35x-specific) */
+        s->sdram_tim3_shdw = value;
+        break;
+
+    case 0x38: /* PWR_MGMT_CTRL (AM35x-specific) */
+        s->pwr_mgmt_ctrl = value;
+        break;
+    case 0x3c: /* PWR_MGMT_CTRL_SHDW (AM35x-specific, inferred) */
+        s->pwr_mgmt_ctrl_shdw = value;
+        break;
+
     case 0x70: /* SDRC_POWER_REG */
         /* 26 WAKEUPPROC, 23:8 AUTOCOUNT, 7 SRFRONRESET, 6
          * SRFRONIDLEREQ, 5:4 CLKCTRL, 3 EXTCLKDIS, 2 PWDENA, 0
          * PAGEPOLICY. */
         s->power_reg = value & 0x04fffffd;
+        break;
+
+    case 0xe4: /* DDR_PHY_CTRL_1 (AM35x-specific, see file header) */
+        s->ddr_phy_ctrl1 = value;
+        break;
+
+    case 0xe8: /* DDR_PHY_CTRL_1_SHDW (AM35x-specific) */
+        s->ddr_phy_ctrl1_shdw = value;
+        break;
+
+    case 0xec: /* DDR_PHY_CTRL_2 (AM35x-specific) */
+        s->ddr_phy_ctrl2 = value;
         break;
 
     default:

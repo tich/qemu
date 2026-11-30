@@ -282,6 +282,7 @@ struct omap_uart_s *omap_uart_init(hwaddr base,
                 qemu_irq txdma, qemu_irq rxdma,
                 const char *label, Chardev *chr);
 void omap_uart_reset(struct omap_uart_s *s);
+MemoryRegion *omap_uart_get_iomem(struct omap_uart_s *s);
 
 struct omap_mpuio_s;
 
@@ -611,14 +612,11 @@ struct omap_sdrc_s *omap_sdrc_init(MemoryRegion *sysmem,
                                    hwaddr base);
 void omap_sdrc_reset(struct omap_sdrc_s *s);
 
-/* OMAP2 general purpose memory controller */
+/* OMAP3 general purpose memory controller */
 struct omap_gpmc_s;
-struct omap_gpmc_s *omap_gpmc_init(struct omap_mpu_state_s *mpu,
-                                   hwaddr base,
-                                   qemu_irq irq, qemu_irq drq);
+struct omap_gpmc_s *omap_gpmc_init(MemoryRegion *sysmem, hwaddr base);
 void omap_gpmc_reset(struct omap_gpmc_s *s);
 void omap_gpmc_attach(struct omap_gpmc_s *s, int cs, MemoryRegion *iomem);
-void omap_gpmc_attach_nand(struct omap_gpmc_s *s, int cs, DeviceState *nand);
 # define cpu_is_omap310(cpu)		(cpu->mpu_model == omap310)
 # define cpu_is_omap1510(cpu)		(cpu->mpu_model == omap1510)
 # define cpu_is_omap2410(cpu)		(cpu->mpu_model == omap2410)

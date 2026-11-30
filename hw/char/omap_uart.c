@@ -63,3 +63,17 @@ struct omap_uart_s *omap_uart_init(hwaddr base,
                                DEVICE_NATIVE_ENDIAN);
     return s;
 }
+
+/*
+ * Exposes the real UART's own MemoryRegion so a caller can move it
+ * under different management than the fixed `base` passed to
+ * omap_uart_init() above -- e.g. hw/arm/omap3.c's board-specific
+ * wiring for the GPMC-attached "ser4" UART, which needs GPMC's own
+ * chip-select enable/base logic to own where (and whether) this UART
+ * is mapped, instead of the fixed mapping every other real UART on
+ * the L4 interconnect uses.
+ */
+MemoryRegion *omap_uart_get_iomem(struct omap_uart_s *s)
+{
+    return sysbus_mmio_get_region(SYS_BUS_DEVICE(s->serial), 0);
+}

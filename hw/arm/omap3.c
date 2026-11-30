@@ -927,8 +927,26 @@ typedef enum {
     /* 4809B000-4809BFFF */ L4ID_MCSPI2_TA,
     /* 4809C000-4809CFFF */ L4ID_MMCSDIO1,
     /* 4809D000-4809DFFF */ L4ID_MMCSDIO1_TA,
-    /* 4809E000-4809EFFF */ L4ID_MSPRO,
-    /* 4809F000-4809FFFF */ L4ID_MSPRO_TA,
+    /*
+     * 4809E000-4809EFFF: "Reserved" in the base OMAP3530 TRM
+     * (SPRUF98Y), right after MMC1's own module+L4TA pair. This slot
+     * is SKU-specific across the OMAP3 family: some variants put a
+     * Memory Stick Pro controller here (the L4ID_MSPRO name this
+     * port originally carried, unused -- no device was ever wired to
+     * it), but the AM3505/AM3517 variant puts a 4th UART (UART4) here
+     * instead (confirmed against the Linux kernel's OMAP3 serial.h
+     * headers: AM35XX_UART4_BASE == 0x4809E000, and TI e2e forum
+     * threads on AM3517 UART4 activation).
+     *
+     * Firmware evidence settles which this board actually has: QNX's
+     * own device list expects /dev/ser1 through /dev/ser4 (all served
+     * by devc-seromap, the OMAP-register-compatible serial driver),
+     * and disassembling the exact routine that polls this address
+     * confirmed a standard poll-THRE-then-write-byte UART sequence --
+     * so this is UART4, not MSPro, on this specific board.
+     */
+    /* 4809E000-4809EFFF */ L4ID_UART4_AM35XX,
+    /* 4809F000-4809FFFF */ L4ID_UART4_AM35XX_TA,
     /* 480A0000-480AAFFF */
     /* 480AB000-480ABFFF */ L4ID_HSUSBOTG,
     /* 480AC000-480ACFFF */ L4ID_HSUSBOTG_TA,
@@ -1133,8 +1151,8 @@ static struct omap_l4_region_s omap3_l4_region[L4ID_COUNT] = {
     [L4ID_MCSPI2_TA   ] = {0x0009b000, 0x1000, L4TYPE_TA},
     [L4ID_MMCSDIO1    ] = {0x0009c000, 0x1000, L4TYPE_GENERIC},
     [L4ID_MMCSDIO1_TA ] = {0x0009d000, 0x1000, L4TYPE_TA},
-    [L4ID_MSPRO       ] = {0x0009e000, 0x1000, L4TYPE_GENERIC},
-    [L4ID_MSPRO_TA    ] = {0x0009f000, 0x1000, L4TYPE_TA},
+    [L4ID_UART4_AM35XX   ] = {0x0009e000, 0x1000, L4TYPE_GENERIC},
+    [L4ID_UART4_AM35XX_TA] = {0x0009f000, 0x1000, L4TYPE_TA},
     [L4ID_HSUSBOTG    ] = {0x000ab000, 0x1000, L4TYPE_GENERIC},
     [L4ID_HSUSBOTG_TA ] = {0x000ac000, 0x1000, L4TYPE_TA},
     [L4ID_MMCSDIO3    ] = {0x000ad000, 0x1000, L4TYPE_GENERIC},
@@ -1277,6 +1295,7 @@ typedef enum {
     L4A_UART2,
     L4A_UART3,
     L4A_UART4,
+    L4A_UART4_AM35XX,
     L4A_DSS,
     L4A_GPIO1,
     L4A_GPIO2,
@@ -1344,6 +1363,7 @@ static const struct omap_l4_agent_info_s omap3_l4_agent_info[L4A_COUNT] = {
     /* L4-Per Agents */
     {L4A_UART3,      L4ID_UART3,     2, 1},
     {L4A_UART4,      L4ID_UART4,     2, 1},
+    {L4A_UART4_AM35XX, L4ID_UART4_AM35XX, 2, 1},
     /* TODO: McBSP2 */
     /* TODO: McBSP3 */
     /* TODO: McBSP4 */
@@ -4389,15 +4409,18 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     s->sdrc = omap_sdrc_init(sysmem, 0x6d000000);
 
     /*
-     * GPMC (and the NAND/NOR flash it would otherwise front) deliberately
-     * not wired up: NAND emulation (hw/block/nand.c) no longer exists in
-     * this QEMU version, and the real unit boots from MMC/SD, not NAND.
-     * Leaving GPMC_CONFIG1_0 (0x6e000060) unmapped means the boot ROM's
-     * own NOR/NAND probe in omap3_boot_rom_emu() reads back zero and
-     * correctly falls through to the MMC/SD boot path, matching the real
-     * unit's own boot sequence.
+     * GPMC now has a real register-level implementation (hw/misc/
+     * omap_gpmc.c) -- see that file's header comment for exactly what
+     * is and isn't modeled. GPMC_CONFIG1_0 still reads back 0 after
+     * reset (CS0's config1 resets to 0, i.e. DEVICETYPE=NOR), so the
+     * boot ROM's own NOR/NAND probe in omap3_boot_rom_emu() still
+     * falls through to the MMC/SD boot path exactly as before; this
+     * isn't a NAND/NOR implementation, it's making the controller
+     * itself (and its chip-select windows, needed to investigate the
+     * unidentified device QNX expects on one of them -- see
+     * Emulation_QNX.md) real instead of absent.
      */
-    s->gpmc = NULL;
+    s->gpmc = omap_gpmc_init(sysmem, 0x6e000000);
 
     /*
      * omap_uart.c in this QEMU version is a simplified, plain-struct
@@ -4432,6 +4455,26 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
             qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART4_IRQ),
             omap_findclk(s, "omap3_uart4_fclk"), NULL, NULL, NULL,
             "uart4", chr_uart4);
+    } else {
+        /*
+         * This board isn't an OMAP3630 (no SoC-internal UART4 at
+         * 0x49042000), but it does need a 4th UART: QNX's own device
+         * list expects /dev/ser1 through /dev/ser4, all served by
+         * devc-seromap (the OMAP-register-compatible serial driver),
+         * and the exact routine QNX ran to use it was traced via the
+         * QEMU monitor's gva2gpa command to physical address
+         * 0x4809e014 -- L4ID_UART4_AM35XX's module region, see that
+         * ID's own comment for the full identification evidence. An
+         * earlier attempt placed this UART behind a GPMC chip-select
+         * at a guessed address (0x28000000); gva2gpa proved that
+         * guess wrong (it was pattern-matching the virtual address
+         * against a GPMC base-address encoding, not an actual
+         * translation) before this fix replaced it.
+         */
+        s->uart[3] = omap_uart_init(
+            omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_UART4_AM35XX), 0),
+            NULL, omap_findclk(s, "omap3_uart1_fclk"), NULL, NULL, NULL,
+            "uart4-am35xx", chr_uart4);
     }
 
     /*
