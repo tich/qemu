@@ -831,9 +831,10 @@ static struct omap3_l3_s *omap3_l3_init(MemoryRegion *sysmem,
 {
     const int n = sizeof(omap3_l3_region) / sizeof(struct omap3_l3_region_s);
     struct omap3_l3_s *bus = g_malloc0(sizeof(*bus) + n * sizeof(void *));
+    const hwaddr iomem_base = base;
     bus->region_count = n;
     bus->base = base;
- 
+
     int i;
     for (i = 0; i < n; i++) {
         switch (omap3_l3_region[i].type) {
@@ -859,7 +860,7 @@ static struct omap3_l3_s *omap3_l3_init(MemoryRegion *sysmem,
 
     memory_region_init_io(&bus->iomem, NULL, &omap3_l3_ops, bus, "omap3_l3",
                           0x01000000);
-    memory_region_add_subregion(sysmem, base, &bus->iomem);
+    memory_region_add_subregion(sysmem, iomem_base, &bus->iomem);
     return bus;
 }
 
