@@ -4676,14 +4676,70 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
                        qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_OHCI_IRQ));
 
     /*
-     * McSPI deliberately not wired up: hw/ssi/omap_spi.c's
-     * omap_mcspi_init() is a plain-struct, function-based constructor
-     * (not a qdev device) that must be called once per physical SPI
-     * controller and requires a DMA-trigger-irq array this port doesn't
-     * wire up (see the s->drq comment above) -- not needed for the
-     * actual goal here (serial console + USB testing).
+     * McSPI1-4: real `spi-master` userspace driver (spi-omap3530.so,
+     * QNX/GM_Volt_22222221) busy-waits on MCSPI_SYSCONFIG during its
+     * own init (see hw/ssi/omap_spi.c's omap_mcspi_reset() comment),
+     * and startup_ccr.sh's `waitfor /dev/spi2`/`waitfor /dev/io-display`
+     * block on it coming up; once past that, the driver's DMA-mode
+     * channel transfer path (omap3530_dmaxfer()) needs a real SDMA
+     * completion, not just the McSPI-local IRQ -- see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03. DMA
+     * trigger lines are wired to the real SDMA engine the same way
+     * MMC's are (omap3_sdma_drq()/omap3_sdma_register_fifo()); -1
+     * marks a channel that doesn't physically exist on that instance
+     * (MCSPI1 has 4 channels, MCSPI2/3 have 2, MCSPI4 has 1) and is
+     * left unconnected/unregistered.
      */
-    s->mcspi = NULL;
+    static const int mcspi_l4a[4] = {
+        L4A_MCSPI1, L4A_MCSPI2, L4A_MCSPI3, L4A_MCSPI4,
+    };
+    static const int mcspi_irq[4] = {
+        OMAP_INT_3XXX_MCSPI1_IRQ, OMAP_INT_3XXX_MCSPI2_IRQ,
+        OMAP_INT_3XXX_MCSPI3_IRQ, OMAP_INT_3XXX_MCSPI4_IRQ,
+    };
+    static const int mcspi_tx_sync[4][4] = {
+        { OMAP3XXX_DMA_SPI1_TX0, OMAP3XXX_DMA_SPI1_TX1,
+          OMAP3XXX_DMA_SPI1_TX2, OMAP3XXX_DMA_SPI1_TX3 },
+        { OMAP3XXX_DMA_SPI2_TX0, OMAP3XXX_DMA_SPI2_TX1, -1, -1 },
+        { OMAP3XXX_DMA_SPI3_TX0, OMAP3XXX_DMA_SPI3_TX1, -1, -1 },
+        { OMAP3XXX_DMA_SPI4_TX0, -1, -1, -1 },
+    };
+    static const int mcspi_rx_sync[4][4] = {
+        { OMAP3XXX_DMA_SPI1_RX0, OMAP3XXX_DMA_SPI1_RX1,
+          OMAP3XXX_DMA_SPI1_RX2, OMAP3XXX_DMA_SPI1_RX3 },
+        { OMAP3XXX_DMA_SPI2_RX0, OMAP3XXX_DMA_SPI2_RX1, -1, -1 },
+        { OMAP3XXX_DMA_SPI3_RX0, OMAP3XXX_DMA_SPI3_RX1, -1, -1 },
+        { OMAP3XXX_DMA_SPI4_RX0, -1, -1, -1 },
+    };
+    static const hwaddr mcspi_ch_tx_off[4] = { 0x38, 0x4c, 0x60, 0x74 };
+    static const hwaddr mcspi_ch_rx_off[4] = { 0x3c, 0x50, 0x64, 0x78 };
+    for (i = 0; i < 4; i++) {
+        int ch;
+        hwaddr mcspi_base;
+
+        s->mcspi[i] = qdev_new(TYPE_OMAP_MCSPI);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(s->mcspi[i]), &error_fatal);
+        busdev = SYS_BUS_DEVICE(s->mcspi[i]);
+        sysbus_connect_irq(busdev, 0,
+                           qdev_get_gpio_in(s->ih[0], mcspi_irq[i]));
+        mcspi_base = omap_l4_region_base(
+                        omap3_l4ta_init(s->l4, mcspi_l4a[i]), 0);
+        sysbus_mmio_map(busdev, 0, mcspi_base);
+        for (ch = 0; ch < 4; ch++) {
+            if (mcspi_tx_sync[i][ch] >= 0) {
+                sysbus_connect_irq(busdev, 1 + 2 * ch,
+                        omap3_sdma_drq(s->sdma, mcspi_tx_sync[i][ch]));
+                omap3_sdma_register_fifo(s->sdma,
+                        mcspi_base + mcspi_ch_tx_off[ch], s->mcspi[i]);
+            }
+            if (mcspi_rx_sync[i][ch] >= 0) {
+                sysbus_connect_irq(busdev, 2 + 2 * ch,
+                        omap3_sdma_drq(s->sdma, mcspi_rx_sync[i][ch]));
+                omap3_sdma_register_fifo(s->sdma,
+                        mcspi_base + mcspi_ch_rx_off[ch], s->mcspi[i]);
+            }
+        }
+    }
 
     omap3_boot_rom_init(s);
 

@@ -111,6 +111,9 @@ typedef struct Omap2GpioState Omap2GpioState;
 DECLARE_INSTANCE_CHECKER(Omap2GpioState, OMAP2_GPIO,
                          TYPE_OMAP2_GPIO)
 
+/* omap_spi.c */
+#define TYPE_OMAP_MCSPI "omap-mcspi"
+
 /* mpu_model must be set before realize; it picks the module count (4 for
  * omap2420, 5 for omap2430, 6 for omap3430 and later) and bank revision. */
 void omap2_gpio_set_mpu_model(Omap2GpioState *gpio, int mpu_model);
@@ -211,6 +214,16 @@ void omap3_sdma_register_fifo(DeviceState *dma, hwaddr addr,
 /* hw/sd/omap3_mmc.c: direct FIFO accessors for omap3_sdma's use. */
 uint32_t omap3_mmc_fifo_read(DeviceState *dev);
 void omap3_mmc_fifo_write(DeviceState *dev, uint32_t value);
+
+/*
+ * hw/ssi/omap_spi.c: direct FIFO accessors for omap3_sdma's use --
+ * unlike MMC's single FIFO register, McSPI has one TX/RX pair per
+ * channel, so the (already page-relative-safe) absolute address is
+ * passed through so the callee can tell which channel's register is
+ * being targeted.
+ */
+uint32_t omap_mcspi_fifo_read(DeviceState *dev, hwaddr addr);
+void omap_mcspi_fifo_write(DeviceState *dev, hwaddr addr, uint32_t value);
 
 struct dma_irq_map {
     int ih;
@@ -487,7 +500,7 @@ struct omap_mpu_state_s {
     struct omap_gpmc_s *gpmc;
     struct omap_sysctl_s *sysc;
 
-    DeviceState *mcspi;
+    DeviceState *mcspi[4];
 
     DeviceState *dss;
 

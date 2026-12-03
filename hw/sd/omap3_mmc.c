@@ -35,7 +35,7 @@
    1 - print non-fatal errors
    2 - print out all commands in processing order
    3 - dump all register accesses and buffer management */
-#define MMC_DEBUG_LEVEL 0
+#define MMC_DEBUG_LEVEL 2
 
 #if MMC_DEBUG_LEVEL>0
 #define TRACE(fmt,...) fprintf(stderr, "%s: " fmt "\n", \
@@ -388,7 +388,7 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
 {
     int i;
     uint32_t x;
-#if MMC_DEBUG_LEVEL>1
+#if MMC_DEBUG_LEVEL>2
     int j;
     uint8_t c, sym[17];
 #endif
@@ -411,7 +411,7 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
             host->fifo[(host->fifo_start + host->fifo_len) & 0xff] = x;
             host->fifo_len++;
         }
-#if MMC_DEBUG_LEVEL>1
+#if MMC_DEBUG_LEVEL>2
         for (i = 0; i < host->fifo_len; ) {
             fprintf(stderr, "%s: [0x%03x] ", __FUNCTION__, i * 4);
             do {
@@ -667,7 +667,7 @@ static uint32_t omap3_mmc_read(void *opaque, hwaddr addr)
 
     switch (addr) {
         case 0x10:
-            TRACE2("SYSCONFIG = %08x", s->sysconfig);
+            fprintf(stderr, "[%s] SYSCONFIG read = %08x\n", DEVICE(s)->id, s->sysconfig);
             return s->sysconfig;
         case 0x14:
             TRACE2("SYSSTATUS = %08x", s->sysstatus | 0x1);
@@ -765,7 +765,7 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
             OMAP_RO_REG(addr);
             break;
         case 0x010:
-            TRACE2("SYSCONFIG = %08x", value);
+            fprintf(stderr, "[%s] SYSCONFIG write = %08x\n", DEVICE(s)->id, value);
             if (value & 2)
                 omap3_mmc_reset(DEVICE(s));
             s->sysconfig = value & 0x31d;

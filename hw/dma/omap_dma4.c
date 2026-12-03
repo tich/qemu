@@ -56,22 +56,35 @@
 #define SDMA_CHANNEL_STRIDE 0x60
 #define SDMA_REGION_SIZE 0x1000
 
-#define CICR_TD_IE      (1 << 0)
+/*
+ * Bit positions per the real AM35x/OMAP35x TRM (SPRUGR0C) Table 7-37
+ * (DMA4_CICRi) and Table 7-39 (DMA4_CSRi) -- these were previously
+ * off by 2 bits (FRAME/LAST/BLOCK at 5/6/7 instead of 3/4/5) and
+ * included a nonexistent "TD" bit at bit 0 (reserved on real
+ * hardware). That meant a real driver's `CICR = 0x8` ("enable end of
+ * frame interrupt, disable others" -- TRM's own documented example
+ * value) got masked to 0 by the old CICR_MASK, so
+ * omap3_sdma_complete() never saw its enable-bit check pass and the
+ * real per-channel completion IRQ never fired, even though the data
+ * transfer itself completed correctly -- found chasing
+ * spi-omap3530.so's DMA-mode transfers timing out forever waiting on
+ * exactly this IRQ. See
+ * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
+ */
 #define CICR_DROP_IE    (1 << 1)
 #define CICR_HALF_IE    (1 << 2)
-#define CICR_FRAME_IE   (1 << 5)
-#define CICR_LAST_IE    (1 << 6)
-#define CICR_BLOCK_IE   (1 << 7)
-#define CICR_MASK       0x000000e7
+#define CICR_FRAME_IE   (1 << 3)
+#define CICR_LAST_IE    (1 << 4)
+#define CICR_BLOCK_IE   (1 << 5)
+#define CICR_MASK       0x0000003e
 
-#define CSR_TD          (1 << 0)
 #define CSR_DROP        (1 << 1)
 #define CSR_HALF        (1 << 2)
-#define CSR_FRAME       (1 << 5)
-#define CSR_LAST        (1 << 6)
-#define CSR_BLOCK       (1 << 7)
-#define CSR_SYNC        (1 << 8)
-#define CSR_MASK        0x000003e7
+#define CSR_FRAME       (1 << 3)
+#define CSR_LAST        (1 << 4)
+#define CSR_BLOCK       (1 << 5)
+#define CSR_SYNC        (1 << 6)
+#define CSR_MASK        0x0000007e
 
 #define CCR_ENABLE          (1 << 7)
 #define CCR_SYNC_LO_MASK    0x1f          /* bits[4:0] */
@@ -180,7 +193,7 @@ typedef struct Omap3SDMAState {
     struct {
         hwaddr addr;
         DeviceState *target;
-    } fifo_map[8];
+    } fifo_map[40];
     int num_fifo;
 
     Omap3SDMAChannel ch[SDMA_NUM_CHANNELS];
@@ -209,12 +222,25 @@ static void omap3_sdma_update_irq(Omap3SDMAState *s, int group)
 static void omap3_sdma_complete(Omap3SDMAState *s, int num)
 {
     Omap3SDMAChannel *c = &s->ch[num];
+    int group;
 
-    c->csr |= CSR_TD | CSR_BLOCK | CSR_FRAME | CSR_LAST;
+    c->csr |= CSR_BLOCK | CSR_FRAME | CSR_LAST;
     c->ccr &= ~CCR_ENABLE;
-    if (c->cicr & (CICR_TD_IE | CICR_BLOCK_IE | CICR_FRAME_IE | CICR_LAST_IE)) {
-        s->irqstatus[0] |= (1 << num);
-        omap3_sdma_update_irq(s, 0);
+    if (c->cicr & (CICR_BLOCK_IE | CICR_FRAME_IE | CICR_LAST_IE)) {
+        /*
+         * Real TRM (7.3.3.1): DMA4_IRQSTATUS_Lj is updated for all four
+         * lines unconditionally on a channel event -- only the actual
+         * line assertion is gated per-line by that line's own
+         * DMA4_IRQENABLE_Lj. The old code only ever touched line 0, so
+         * a channel whose owning driver attaches to a different line
+         * (e.g. spi-omap3530.so attaches channel N's completion to
+         * line N) never saw its IRQSTATUS bit set at all. See
+         * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
+         */
+        for (group = 0; group < 4; group++) {
+            s->irqstatus[group] |= (1 << num);
+            omap3_sdma_update_irq(s, group);
+        }
     }
 }
 
@@ -253,13 +279,31 @@ static DeviceState *omap3_sdma_fifo_lookup(Omap3SDMAState *s, hwaddr addr)
     return NULL;
 }
 
+static uint32_t omap3_sdma_fifo_read(DeviceState *fifo, hwaddr addr)
+{
+    if (object_dynamic_cast(OBJECT(fifo), TYPE_OMAP_MCSPI)) {
+        return omap_mcspi_fifo_read(fifo, addr);
+    }
+    return omap3_mmc_fifo_read(fifo);
+}
+
+static void omap3_sdma_fifo_write(DeviceState *fifo, hwaddr addr,
+                                  uint32_t value)
+{
+    if (object_dynamic_cast(OBJECT(fifo), TYPE_OMAP_MCSPI)) {
+        omap_mcspi_fifo_write(fifo, addr, value);
+    } else {
+        omap3_mmc_fifo_write(fifo, value);
+    }
+}
+
 static void omap3_sdma_elem_read(Omap3SDMAState *s, hwaddr addr,
                                  uint8_t *buf, unsigned elem_size)
 {
     DeviceState *fifo = omap3_sdma_fifo_lookup(s, addr);
 
     if (fifo) {
-        uint32_t v = omap3_mmc_fifo_read(fifo);
+        uint32_t v = omap3_sdma_fifo_read(fifo, addr);
         memcpy(buf, &v, elem_size);
     } else {
         address_space_read(&address_space_memory, addr,
@@ -275,7 +319,7 @@ static void omap3_sdma_elem_write(Omap3SDMAState *s, hwaddr addr,
     if (fifo) {
         uint32_t v = 0;
         memcpy(&v, buf, elem_size);
-        omap3_mmc_fifo_write(fifo, v);
+        omap3_sdma_fifo_write(fifo, addr, v);
     } else {
         address_space_write(&address_space_memory, addr,
                             MEMTXATTRS_UNSPECIFIED, buf, elem_size);
@@ -422,6 +466,18 @@ static void omap3_sdma_drq_handler(void *opaque, int line, int level)
      * and necessary (guest code polls for completion immediately
      * after triggering the transfer, faster than a deferred bottom-half
      * would run).
+     *
+     * A DRQ pulse with no matching enabled channel is expected and
+     * harmless, not just at startup: qemu_set_irq() isn't edge-
+     * detecting, so a peripheral that re-evaluates its DRQ line on
+     * every register touch (e.g. hw/ssi/omap_spi.c's
+     * omap_mcspi_dmarequest_update(), called once per byte) re-fires
+     * this handler on every touch, including ones after this line's
+     * own channel has already completed and disabled itself but the
+     * peripheral's own status bit hasn't been cleared yet (e.g. a
+     * same-direction channel still draining on the other side of a
+     * full-duplex transfer). See
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
      */
     for (ch = 0; ch < SDMA_NUM_CHANNELS; ch++) {
         Omap3SDMAChannel *c = &s->ch[ch];

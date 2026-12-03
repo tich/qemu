@@ -22,12 +22,18 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
-#include "hw/core/hw-error.h"
 #include "hw/core/irq.h"
+#include "hw/core/sysbus.h"
 #include "hw/arm/omap.h"
+#include "qemu/module.h"
+#include "qapi/error.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(OmapMcspiState, OMAP_MCSPI)
 
 /* Multichannel SPI */
-struct omap_mcspi_s {
+struct OmapMcspiState {
+    SysBusDevice parent_obj;
+
     MemoryRegion iomem;
     qemu_irq irq;
     int chnum;
@@ -54,26 +60,26 @@ struct omap_mcspi_s {
     } ch[4];
 };
 
-static inline void omap_mcspi_interrupt_update(struct omap_mcspi_s *s)
+static inline void omap_mcspi_interrupt_update(OmapMcspiState *s)
 {
     qemu_set_irq(s->irq, s->irqst & s->irqen);
 }
 
 static inline void omap_mcspi_dmarequest_update(struct omap_mcspi_ch_s *ch)
 {
-    qemu_set_irq(ch->txdrq,
-                    (ch->control & 1) &&		/* EN */
-                    (ch->config & (1 << 14)) &&		/* DMAW */
-                    (ch->status & (1 << 1)) &&		/* TXS */
-                    ((ch->config >> 12) & 3) != 1);	/* TRM */
-    qemu_set_irq(ch->rxdrq,
-                    (ch->control & 1) &&		/* EN */
-                    (ch->config & (1 << 15)) &&		/* DMAW */
-                    (ch->status & (1 << 0)) &&		/* RXS */
-                    ((ch->config >> 12) & 3) != 2);	/* TRM */
+    int tx = (ch->control & 1) &&		/* EN */
+             (ch->config & (1 << 14)) &&	/* DMAW */
+             (ch->status & (1 << 1)) &&	/* TXS */
+             ((ch->config >> 12) & 3) != 1;	/* TRM */
+    int rx = (ch->control & 1) &&		/* EN */
+             (ch->config & (1 << 15)) &&	/* DMAW */
+             (ch->status & (1 << 0)) &&	/* RXS */
+             ((ch->config >> 12) & 3) != 2;	/* TRM */
+    qemu_set_irq(ch->txdrq, tx);
+    qemu_set_irq(ch->rxdrq, rx);
 }
 
-static void omap_mcspi_transfer_run(struct omap_mcspi_s *s, int chnum)
+static void omap_mcspi_transfer_run(OmapMcspiState *s, int chnum)
 {
     struct omap_mcspi_ch_s *ch = s->ch + chnum;
 
@@ -112,11 +118,21 @@ intr_update:
     omap_mcspi_dmarequest_update(ch);
 }
 
-void omap_mcspi_reset(struct omap_mcspi_s *s)
+static void omap_mcspi_reset(DeviceState *dev)
 {
+    OmapMcspiState *s = OMAP_MCSPI(dev);
     int ch;
 
-    s->sysconfig = 0;
+    /*
+     * Real silicon's post-reset MCSPI_SYSCONFIG reads back with
+     * AUTOIDLE (bit 0) already set, not 0 -- confirmed against the
+     * AM35x TRM (SPRUGR0C) MCSPI_SYSCONFIG register description and
+     * the real spi-omap3530.so driver (QNX/GM_Volt_22222221), whose
+     * omap3530_init() writes SOFTRESET then busy-waits forever on
+     * exactly this bit being 1. See
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
+     */
+    s->sysconfig = 1;
     s->systest = 0;
     s->irqst = 0;
     s->irqen = 0;
@@ -134,15 +150,10 @@ void omap_mcspi_reset(struct omap_mcspi_s *s)
     omap_mcspi_interrupt_update(s);
 }
 
-static uint64_t omap_mcspi_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t omap_mcspi_read_aligned(OmapMcspiState *s, hwaddr addr)
 {
-    struct omap_mcspi_s *s = opaque;
     int ch = 0;
     uint32_t ret;
-
-    if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
-    }
 
     switch (addr) {
     case 0x00:	/* MCSPI_REVISION */
@@ -222,14 +233,41 @@ static uint64_t omap_mcspi_read(void *opaque, hwaddr addr, unsigned size)
     return 0;
 }
 
+static uint64_t omap_mcspi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    OmapMcspiState *s = opaque;
+
+    if (size != 4) {
+        /*
+         * Sub-word access: synthesize it from the aligned 32-bit
+         * register instead of omap_badwidth_read32(), which would
+         * re-read via the global address_space_memory using `addr`
+         * as if it were an absolute physical address -- but `addr`
+         * here is this device's own region-relative offset. Same bug
+         * class fixed in hw/gpio/omap_gpio.c and hw/char/omap_uart.c,
+         * see investigations/qnx-panasonic-emulation/LOG.md,
+         * 2026-12-03.
+         */
+        return omap_mcspi_read_aligned(s, addr & ~3) >> ((addr & 3) << 3);
+    }
+
+    return omap_mcspi_read_aligned(s, addr);
+}
+
 static void omap_mcspi_write(void *opaque, hwaddr addr,
                              uint64_t value, unsigned size)
 {
-    struct omap_mcspi_s *s = opaque;
+    OmapMcspiState *s = opaque;
     int ch = 0;
 
     if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
+        hwaddr aligned = addr & ~3;
+        int shift = (addr & 3) << 3;
+        uint32_t cur = omap_mcspi_read_aligned(s, aligned);
+        uint32_t mask = (size == 1 ? 0xff : 0xffff) << shift;
+
+        omap_mcspi_write(opaque, aligned,
+                        (cur & ~mask) | ((value << shift) & mask), 4);
         return;
     }
 
@@ -249,7 +287,7 @@ static void omap_mcspi_write(void *opaque, hwaddr addr,
 
     case 0x10:	/* MCSPI_SYSCONFIG */
         if (value & (1 << 1))				/* SOFTRESET */
-            omap_mcspi_reset(s);
+            omap_mcspi_reset(DEVICE(s));
         s->sysconfig = value & 0x31d;
         break;
 
@@ -343,38 +381,76 @@ static void omap_mcspi_write(void *opaque, hwaddr addr,
 static const MemoryRegionOps omap_mcspi_ops = {
     .read = omap_mcspi_read,
     .write = omap_mcspi_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
-struct omap_mcspi_s *omap_mcspi_init(struct omap_target_agent_s *ta, int chnum,
-                qemu_irq irq, qemu_irq *drq, omap_clk fclk, omap_clk iclk)
+static void omap_mcspi_realize(DeviceState *dev, Error **errp)
 {
-    struct omap_mcspi_s *s = g_new0(struct omap_mcspi_s, 1);
-    struct omap_mcspi_ch_s *ch = s->ch;
+    OmapMcspiState *s = OMAP_MCSPI(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    int i;
 
-    s->irq = irq;
-    s->chnum = chnum;
-    while (chnum --) {
-        ch->txdrq = *drq ++;
-        ch->rxdrq = *drq ++;
-        ch ++;
+    s->chnum = 4;
+    sysbus_init_irq(sbd, &s->irq);
+    /*
+     * Per-channel DMA trigger outputs (sysbus IRQ indices 1..8):
+     * board code connects whichever of these exist on the real
+     * physical instance (MCSPI1 has 4 channels, MCSPI2/3 have 2,
+     * MCSPI4 has 1) to the real SDMA engine via omap3_sdma_drq();
+     * any left unconnected are safe no-ops (qemu_set_irq on an
+     * unconnected sysbus IRQ output).
+     */
+    for (i = 0; i < 4; i++) {
+        sysbus_init_irq(sbd, &s->ch[i].txdrq);
+        sysbus_init_irq(sbd, &s->ch[i].rxdrq);
     }
-    omap_mcspi_reset(s);
-
-    memory_region_init_io(&s->iomem, NULL, &omap_mcspi_ops, s, "omap.mcspi",
-                          omap_l4_region_size(ta, 0));
-    omap_l4_attach(ta, 0, &s->iomem);
-
-    return s;
+    memory_region_init_io(&s->iomem, OBJECT(s), &omap_mcspi_ops, s,
+                          "omap.mcspi", 0x1000);
+    sysbus_init_mmio(sbd, &s->iomem);
 }
 
-void omap_mcspi_attach(struct omap_mcspi_s *s,
-                uint32_t (*txrx)(void *opaque, uint32_t, int), void *opaque,
-                int chipselect)
+/*
+ * Direct FIFO accessors for omap3_sdma's use (see
+ * hw/dma/omap_dma4.c's Omap3SDMAState::fifo_map comment) -- unlike
+ * MMC's single FIFO register, McSPI has one TX/RX register pair per
+ * channel, so the channel is recovered from the (page-relative-safe)
+ * address instead of being implicit.
+ */
+uint32_t omap_mcspi_fifo_read(DeviceState *dev, hwaddr addr)
 {
-    if (chipselect < 0 || chipselect >= s->chnum)
-        hw_error("%s: Bad chipselect %i\n", __func__, chipselect);
+    OmapMcspiState *s = OMAP_MCSPI(dev);
 
-    s->ch[chipselect].txrx = txrx;
-    s->ch[chipselect].opaque = opaque;
+    return omap_mcspi_read(s, addr & 0xfff, 4);
 }
+
+void omap_mcspi_fifo_write(DeviceState *dev, hwaddr addr, uint32_t value)
+{
+    OmapMcspiState *s = OMAP_MCSPI(dev);
+
+    omap_mcspi_write(s, addr & 0xfff, value, 4);
+}
+
+static void omap_mcspi_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = omap_mcspi_realize;
+    device_class_set_legacy_reset(dc, omap_mcspi_reset);
+    dc->user_creatable = false;
+}
+
+static const TypeInfo omap_mcspi_info = {
+    .name          = TYPE_OMAP_MCSPI,
+    .parent        = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(OmapMcspiState),
+    .class_init    = omap_mcspi_class_init,
+};
+
+static void omap_spi_register_types(void)
+{
+    type_register_static(&omap_mcspi_info);
+}
+
+type_init(omap_spi_register_types)
