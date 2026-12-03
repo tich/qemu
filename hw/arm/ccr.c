@@ -73,6 +73,7 @@ static void ccr_init(MachineState *machine)
     MemoryRegion *sysmem = get_system_memory();
     struct ccr_s *s = g_new0(struct ccr_s, 1);
     DriveInfo *dsd = drive_get(IF_SD, 0, 0);
+    DriveInfo *dsd1 = drive_get(IF_SD, 0, 1);
 
     if (!dsd) {
         error_report("ccr: an SD/MMC card image is required (-sd <image>)");
@@ -84,6 +85,23 @@ static void ccr_init(MachineState *machine)
                             serial_hd(2), serial_hd(3));
 
     omap3_mmc_attach(s->cpu->omap3_mmc[0], blk_by_legacy_dinfo(dsd), 0, 0);
+
+    /*
+     * Real hardware has a second, physically separate MMCHS/SD host
+     * controller (MMC3, base 0x480AD000, irq 94) for QNX's "hd1" --
+     * confirmed from the real system-manager config's second
+     * devb-mmcsd-pasa-ccr invocation (see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03).
+     * omap3_mpu_init() already models this controller in full
+     * (omap3.c's omap3_mmc[2]) as stock OMAP3 BeagleBoard-derived
+     * code; this board file just never attached a card to it.
+     * Optional -- an extra -drive if=sd,index=1,... is needed to use
+     * it; without one, MMC3 is present but cardless, same as before
+     * this change for any existing invocation.
+     */
+    if (dsd1) {
+        omap3_mmc_attach(s->cpu->omap3_mmc[2], blk_by_legacy_dinfo(dsd1), 0, 0);
+    }
 
     s->twl4030 = twl4030_init(omap_i2c_bus(s->cpu->i2c[0]),
                               qdev_get_gpio_in(DEVICE(s->cpu->ih[0]),
