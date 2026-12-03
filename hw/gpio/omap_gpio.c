@@ -368,7 +368,18 @@ static uint64_t omap2_gpio_module_read(void *opaque, hwaddr addr,
     struct omap2_gpio_s *s = opaque;
 
     if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
+        /*
+         * Sub-word access: synthesize it from the aligned 32-bit
+         * register instead of omap_badwidth_read32(), which re-reads
+         * via the global address_space_memory using `addr` -- but
+         * `addr` here is the offset within this device's own MMIO
+         * region, not an absolute physical address, so that re-read
+         * would land on whatever (usually unmapped) physical address
+         * matches the raw offset. Mirrors the original qemu-linaro
+         * omap2_gpio_module_readp().
+         */
+        return omap2_gpio_module_read(opaque, addr & ~3, 4) >>
+               ((addr & 3) << 3);
     }
 
     switch (addr) {
@@ -447,8 +458,55 @@ static void omap2_gpio_module_write(void *opaque, hwaddr addr,
     int ln;
 
     if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
-        return;
+        /* Same rationale as the read side: handle locally rather
+         * than going through omap_badwidth_write32()'s absolute-
+         * address re-dispatch. Mirrors omap2_gpio_module_writep(). */
+        hwaddr aligned = addr & ~3;
+        int shift = (addr & 3) << 3;
+        uint32_t mask = (size == 1 ? 0xff : 0xffff) << shift;
+        uint32_t cur = 0;
+
+        switch (aligned) {
+        case 0x00:	/* GPIO_REVISION */
+        case 0x14:	/* GPIO_SYSSTATUS */
+        case 0x38:	/* GPIO_DATAIN */
+            /* read-only, ignore quietly */
+            return;
+
+        case 0x10:	/* GPIO_SYSCONFIG */
+        case 0x1c:	/* GPIO_IRQENABLE1 */
+        case 0x20:	/* GPIO_WAKEUPENABLE */
+        case 0x2c:	/* GPIO_IRQENABLE2 */
+        case 0x30:	/* GPIO_CTRL */
+        case 0x34:	/* GPIO_OE */
+        case 0x3c:	/* GPIO_DATAOUT */
+        case 0x40:	/* GPIO_LEVELDETECT0 */
+        case 0x44:	/* GPIO_LEVELDETECT1 */
+        case 0x48:	/* GPIO_RISINGDETECT */
+        case 0x4c:	/* GPIO_FALLINGDETECT */
+        case 0x50:	/* GPIO_DEBOUNCENABLE */
+        case 0x54:	/* GPIO_DEBOUNCINGTIME */
+            cur = omap2_gpio_module_read(opaque, aligned, 4) & ~mask;
+            /* fall through */
+        case 0x18:	/* GPIO_IRQSTATUS1 */
+        case 0x28:	/* GPIO_IRQSTATUS2 */
+        case 0x60:	/* GPIO_CLEARIRQENABLE1 */
+        case 0x64:	/* GPIO_SETIRQENABLE1 */
+        case 0x70:	/* GPIO_CLEARIRQENABLE2 */
+        case 0x74:	/* GPIO_SETIREQNEABLE2 */
+        case 0x80:	/* GPIO_CLEARWKUENA */
+        case 0x84:	/* GPIO_SETWKUENA */
+        case 0x90:	/* GPIO_CLEARDATAOUT */
+        case 0x94:	/* GPIO_SETDATAOUT */
+            omap2_gpio_module_write(opaque, aligned,
+                                    cur | ((value & (mask >> shift)) << shift),
+                                    4);
+            return;
+
+        default:
+            OMAP_BAD_REG(addr);
+            return;
+        }
     }
 
     switch (addr) {
@@ -612,7 +670,11 @@ static uint64_t omap2_gpif_top_read(void *opaque, hwaddr addr,
     Omap2GpioState *s = opaque;
 
     if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
+        /* See omap2_gpio_module_read()'s comment: don't redispatch
+         * through the global address space with a region-relative
+         * offset. */
+        return omap2_gpif_top_read(opaque, addr & ~3, 4) >>
+               ((addr & 3) << 3);
     }
 
     switch (addr) {
@@ -645,7 +707,11 @@ static void omap2_gpif_top_write(void *opaque, hwaddr addr,
     Omap2GpioState *s = opaque;
 
     if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
+        /* None of this region's registers have partial-write
+         * semantics worth preserving across a sub-word access (unlike
+         * the GPIO module registers); just flag it the same way an
+         * out-of-range offset would be. */
+        OMAP_BAD_REG(addr);
         return;
     }
 
