@@ -1,11 +1,14 @@
 /*
  * GM "CCR" (Cruze/Volt-shared radio platform) MyLink head unit emulation.
  *
- * Real hardware: TI OMAP3530 (confirmed two independent ways: literal
- * "omap3530" strings dominate the real firmware's binaries 105:0 and
- * 70:43 over "am3517", and the actual board's main IC was physically
- * inspected and matches an OMAP35xx package, not AM3517 -- see
- * chevy/FINDINGS.md SA16), QNX Neutrino (SDP 6.5-era), booting via a
+ * Real hardware: TI AM3517 (per the user's direct correction,
+ * 2026-12-02 -- supersedes an earlier OMAP3530 attribution recorded in
+ * chevy/FINDINGS.md SA16 and chevy/Emulation_QNX.md; that earlier
+ * "confirmed" write-up is wrong and needs its own correction pass).
+ * AM3517 is pin/peripheral-compatible with OMAP3530 for everything
+ * this port touches (same MPU subsystem, INTCPS layout, and MMCHS IP
+ * block), so reusing omap3430/omap3_mpu_init() here is still correct.
+ * QNX Neutrino (SDP 6.5-era), booting via a
  * FAT-formatted MMC/SD card with X-Loader ("MLO") + a combined
  * QNX startup+imagefs image ("QNX001"). Boot script confirms
  * BOARD=beagle at the QNX level, i.e. this platform's own BSP already
@@ -99,7 +102,7 @@ static void ccr_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
 
-    mc->desc = "GM CCR MyLink head unit (OMAP3530)";
+    mc->desc = "GM CCR MyLink head unit (AM3517)";
     mc->init = ccr_init;
     mc->ignore_memory_transaction_failures = true;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
