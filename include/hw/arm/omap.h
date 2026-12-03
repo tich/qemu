@@ -114,6 +114,9 @@ DECLARE_INSTANCE_CHECKER(Omap2GpioState, OMAP2_GPIO,
 /* omap_spi.c */
 #define TYPE_OMAP_MCSPI "omap-mcspi"
 
+/* hw/display/omap_dss.c */
+#define TYPE_OMAP_DSS "omap-dss"
+
 /* mpu_model must be set before realize; it picks the module count (4 for
  * omap2420, 5 for omap2430, 6 for omap3430 and later) and bank revision. */
 void omap2_gpio_set_mpu_model(Omap2GpioState *gpio, int mpu_model);

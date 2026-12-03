@@ -4479,14 +4479,25 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     }
 
     /*
-     * DSS (display subsystem) deliberately not wired up: porting
-     * hw/display/omap_dss.c to this QEMU version is substantial
-     * additional work (removed generic helpers: omap_badwidth_read32/
-     * write32, cpu_physical_memory_map/unmap, struct rfbi_chip_s) that
-     * isn't needed for the actual goal here (serial console + USB
-     * testing, not graphics). s->dss stays NULL; nothing else in this
-     * file dereferences it unconditionally.
+     * DSS (display subsystem): real `io-display`
+     * (devg-omap35xx.so@omap_mode_init()) SIGBUSes mapping/touching
+     * this region at all, then busy-waits forever on
+     * DSS_SYSSTATUS/DISPC_SYSSTATUS's RESETDONE bit and
+     * VENC_F_CONTROL's self-clearing reset bit if it's merely mapped
+     * without real register behavior. hw/display/omap_dss.c is a
+     * from-scratch implementation (not a port of the old qemu-linaro
+     * omap_dss.c, which used removed generic helpers) -- real
+     * register behavior for the whole block, plus actual pixel
+     * rendering of the DISPC graphics (GFX) overlay into a
+     * QemuConsole (all documented GFXFORMAT encodings; VID1/VID2
+     * video overlays are register-only, not composited) -- see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
      */
+    s->dss = qdev_new(TYPE_OMAP_DSS);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->dss), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(s->dss), 0,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_DSS_IRQ));
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->dss), 0, 0x48050000);
 
     /*
      * OMAP2/3 6-bank GPIO ("omap2-gpio"), ported into hw/gpio/omap_gpio.c

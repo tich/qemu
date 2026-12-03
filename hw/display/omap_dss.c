@@ -1,1093 +1,569 @@
 /*
- * OMAP2 Display Subsystem.
+ * TI OMAP3/AM35x Display Subsystem (DSS top + DISPC + RFBI + VENC).
  *
- * Copyright (C) 2008 Nokia Corporation
- * Written by Andrzej Zaborowski <andrew@openedhand.com>
+ * Real register behavior for the full 4KB block (DSS top 0x000-0x3FF,
+ * DISPC 0x400-0x7FF, RFBI 0x800-0xBFF, VENC 0xC00-0xFFF -- real TRM
+ * SPRUGR0C chapter 12 physical map, relative to base 0x48050000), plus
+ * actual pixel output for the DISPC graphics (GFX) overlay -- the
+ * plane a framebuffer-style UI driver uses.
  *
- * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General Public License as
- * published by the Free Software Foundation; either version 2 or
- * (at your option) version 3 of the License.
+ * What's real:
+ * - Every register in the 4KB block is a plain read/write store
+ *   (so nothing in this range SIGBUSes the guest the way an
+ *   entirely-unmapped region would), with these specific behaviors
+ *   layered on top:
+ *   - DSS_SYSSTATUS/DISPC_SYSSTATUS/RFBI_SYSSTATUS (each block's own
+ *     SYSSTATUS, offset 0x014 from that block's base) always read
+ *     back RESETDONE (bit 0) set: the real driver
+ *     (QNX/GM_Volt_22222221/fs0_extracted/devg-omap35xx.so,
+ *     omap_mode_init()) writes SOFTRESET to DSS_SYSCONFIG/
+ *     DISPC_SYSCONFIG and busy-waits on exactly this bit.
+ *   - VENC_F_CONTROL (offset 0xC08, i.e. VENC-relative 0x008) clears
+ *     bit 8 (RSZ) on every write before storing: the same real driver
+ *     writes 0x100 there and busy-waits for bit 8 to clear (a
+ *     self-clearing reset-style bit on real hardware).
+ *   - The DISPC graphics overlay (DISPC_CONTROL LCDENABLE,
+ *     DISPC_GFX_ATTRIBUTES/SIZE/BA0/ROW_INC/PIXEL_INC/TABLE_BA) is
+ *     rendered for real into a QemuConsole on every
+ *     `graphic_hw_update()` (console refresh, or an explicit
+ *     `screendump`), blitting from guest memory. All 11 real
+ *     DISPC_GFX_ATTRIBUTES GFXFORMAT encodings are implemented
+ *     (BITMAP1/2/4/8 CLUT, RGB12, ARGB16, RGB16, RGB24 unpacked/
+ *     packed, ARGB32, RGBA32, RGBx32), with exact bit layouts taken
+ *     from the real TRM (SPRUGR0C section 12.4.2.2, the per-format
+ *     "data memory organization" diagrams) -- not guessed.
  *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
+ * Known, deliberate simplifications (real hardware does more):
+ * - Only the GFX (graphics) overlay is rendered. VID1/VID2 (the two
+ *   video/YUV overlay pipelines) are register-stored but never
+ *   composited -- no YUV->RGB conversion, no alpha blending between
+ *   planes. Fine for a framebuffer-style UI; wrong if QNX ever drives
+ *   a camera/video overlay through DISPC.
+ * - DISPC_GFX_POSITION is ignored: the overlay is rendered at (0,0)
+ *   sized to DISPC_GFX_SIZE, not composited onto a separately-sized
+ *   DISPC_SIZE_LCD canvas with a background color showing through
+ *   elsewhere. Correct for the common case (a full-screen UI
+ *   framebuffer, GFX_SIZE == SIZE_LCD, GFX_POSITION == 0,0).
+ * - DISPC_GFX_BA1 (the alternate/double-buffer base address) is
+ *   ignored; always renders from GFX_BA0.
+ * - No shadow-register/GOLCD latching: register writes take effect
+ *   immediately, not on the next vertical blank as real silicon does.
+ * - DISPC_GFX_PIXEL_INC != 1 (non-contiguous pixels) isn't supported
+ *   -- logged once (LOG_UNIMP) and treated as contiguous.
+ * - No real IRQ generation (FRAMEDONE/VSYNC etc.) -- DISPC_IRQSTATUS/
+ *   IRQENABLE are plain stores. If a driver ever blocks waiting for a
+ *   DSS interrupt rather than polling, it will hang; not observed in
+ *   `omap_mode_init()`'s decompile.
+ * - CLUT (BITMAP1/2/4/8) palette entry format in memory (pointed to
+ *   by DISPC_GFX_TABLE_BA) is *assumed* to match the TRM's RGB24
+ *   "unpacked in 32-bit container" layout (byte0=B,1=G,2=R,3=unused)
+ *   -- this is the real layout for pixel *data* in that format, but
+ *   the palette/gamma table's own entry layout isn't separately
+ *   diagrammed in SPRUGR0C's palette section (12.4.2.2.2); not
+ *   independently verified. Revisit if a CLUT-mode plane ever renders
+ *   visibly wrong.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program; if not, see <http://www.gnu.org/licenses/>.
+ * Confirmed against the real AM35x/OMAP35x TRM (SPRUGR0C) chapter 12
+ * register offset tables and the real decompiled driver -- see
+ * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
  */
-
 #include "qemu/osdep.h"
-#include "qemu/log.h"
-#include "hw/core/hw-error.h"
-#include "hw/core/irq.h"
-#include "ui/console.h"
+#include "hw/core/sysbus.h"
 #include "hw/arm/omap.h"
+#include "qapi/error.h"
+#include "qemu/log.h"
+#include "ui/console.h"
+#include "ui/pixel_ops.h"
+#include "framebuffer.h"
+#include "system/address-spaces.h"
+#include "system/physmem.h"
 
-struct omap_dss_s {
+OBJECT_DECLARE_SIMPLE_TYPE(OmapDssState, OMAP_DSS)
+
+#define OMAP_DSS_REGION_SIZE 0x1000
+
+struct OmapDssState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
     qemu_irq irq;
-    qemu_irq drq;
-    DisplayState *state;
-    MemoryRegion iomem_diss1, iomem_disc1, iomem_rfbi1, iomem_venc1, iomem_im3;
+    uint32_t regs[OMAP_DSS_REGION_SIZE / 4];
 
-    int autoidle;
-    int control;
-    int enable;
-
-    struct omap_dss_panel_s {
-        int enable;
-        int nx;
-        int ny;
-
-        int x;
-        int y;
-    } dig, lcd;
-
-    struct {
-        uint32_t idlemode;
-        uint32_t irqst;
-        uint32_t irqen;
-        uint32_t control;
-        uint32_t config;
-        uint32_t capable;
-        uint32_t timing[4];
-        int line;
-        uint32_t bg[2];
-        uint32_t trans[2];
-
-        struct omap_dss_plane_s {
-            int enable;
-            int bpp;
-            int posx;
-            int posy;
-            int nx;
-            int ny;
-
-            hwaddr addr[3];
-
-            uint32_t attr;
-            uint32_t tresh;
-            int rowinc;
-            int colinc;
-            int wininc;
-        } l[3];
-
-        int invalidate;
-        uint16_t palette[256];
-    } dispc;
-
-    struct {
-        int idlemode;
-        uint32_t control;
-        int enable;
-        int pixels;
-        int busy;
-        int skiplines;
-        uint16_t rxbuf;
-        uint32_t config[2];
-        uint32_t time[4];
-        uint32_t data[6];
-        uint16_t vsync;
-        uint16_t hsync;
-        struct rfbi_chip_s *chip[2];
-    } rfbi;
+    MemoryRegion *sysmem;
+    MemoryRegionSection fbsection;
+    QemuConsole *con;
+    int invalidate;
 };
 
-static void omap_dispc_interrupt_update(struct omap_dss_s *s)
+#define DSS_SYSSTATUS           0x014
+#define DISPC_BASE              0x400
+#define DISPC_SYSSTATUS         0x414
+#define DISPC_CONTROL           0x440
+#define DISPC_CONTROL_GO_MASK   ((1 << 5) | (1 << 6))  /* GOLCD, GODIGITAL */
+#define DISPC_GFX_BA0            0x480
+#define DISPC_GFX_SIZE           0x48c
+#define DISPC_GFX_ATTRIBUTES     0x4a0
+#define DISPC_GFX_ROW_INC        0x4ac
+#define DISPC_GFX_PIXEL_INC      0x4b0
+#define DISPC_GFX_TABLE_BA       0x4b8
+#define RFBI_SYSSTATUS          0x814
+#define VENC_F_CONTROL          0xc08
+
+/*
+ * Temporary: log every DSS/DISPC/RFBI/VENC access so we can see
+ * whether/when the guest ever touches the GFX overlay registers past
+ * `io-display`'s own init. Strip before commit unless still actively
+ * debugging -- see investigations/qnx-panasonic-emulation/PROCESS.md's
+ * debug instrumentation convention.
+ */
+#define DSS_DEBUG 0
+
+#if DSS_DEBUG
+static const char *omap_dss_block_name(hwaddr aligned)
 {
-    qemu_set_irq(s->irq, s->dispc.irqst & s->dispc.irqen);
-}
-
-static void omap_rfbi_reset(struct omap_dss_s *s)
-{
-    s->rfbi.idlemode = 0;
-    s->rfbi.control = 2;
-    s->rfbi.enable = 0;
-    s->rfbi.pixels = 0;
-    s->rfbi.skiplines = 0;
-    s->rfbi.busy = 0;
-    s->rfbi.config[0] = 0x00310000;
-    s->rfbi.config[1] = 0x00310000;
-    s->rfbi.time[0] = 0;
-    s->rfbi.time[1] = 0;
-    s->rfbi.time[2] = 0;
-    s->rfbi.time[3] = 0;
-    s->rfbi.data[0] = 0;
-    s->rfbi.data[1] = 0;
-    s->rfbi.data[2] = 0;
-    s->rfbi.data[3] = 0;
-    s->rfbi.data[4] = 0;
-    s->rfbi.data[5] = 0;
-    s->rfbi.vsync = 0;
-    s->rfbi.hsync = 0;
-}
-
-void omap_dss_reset(struct omap_dss_s *s)
-{
-    s->autoidle = 0;
-    s->control = 0;
-    s->enable = 0;
-
-    s->dig.enable = 0;
-    s->dig.nx = 1;
-    s->dig.ny = 1;
-
-    s->lcd.enable = 0;
-    s->lcd.nx = 1;
-    s->lcd.ny = 1;
-
-    s->dispc.idlemode = 0;
-    s->dispc.irqst = 0;
-    s->dispc.irqen = 0;
-    s->dispc.control = 0;
-    s->dispc.config = 0;
-    s->dispc.capable = 0x161;
-    s->dispc.timing[0] = 0;
-    s->dispc.timing[1] = 0;
-    s->dispc.timing[2] = 0;
-    s->dispc.timing[3] = 0;
-    s->dispc.line = 0;
-    s->dispc.bg[0] = 0;
-    s->dispc.bg[1] = 0;
-    s->dispc.trans[0] = 0;
-    s->dispc.trans[1] = 0;
-
-    s->dispc.l[0].enable = 0;
-    s->dispc.l[0].bpp = 0;
-    s->dispc.l[0].addr[0] = 0;
-    s->dispc.l[0].addr[1] = 0;
-    s->dispc.l[0].addr[2] = 0;
-    s->dispc.l[0].posx = 0;
-    s->dispc.l[0].posy = 0;
-    s->dispc.l[0].nx = 1;
-    s->dispc.l[0].ny = 1;
-    s->dispc.l[0].attr = 0;
-    s->dispc.l[0].tresh = 0;
-    s->dispc.l[0].rowinc = 1;
-    s->dispc.l[0].colinc = 1;
-    s->dispc.l[0].wininc = 0;
-
-    omap_rfbi_reset(s);
-    omap_dispc_interrupt_update(s);
-}
-
-static uint64_t omap_diss_read(void *opaque, hwaddr addr,
-                               unsigned size)
-{
-    struct omap_dss_s *s = opaque;
-
-    if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
-    }
-
-    switch (addr) {
-    case 0x00:  /* DSS_REVISIONNUMBER */
-        return 0x20;
-
-    case 0x10:  /* DSS_SYSCONFIG */
-        return s->autoidle;
-
-    case 0x14:  /* DSS_SYSSTATUS */
-        return 1;                       /* RESETDONE */
-
-    case 0x40:  /* DSS_CONTROL */
-        return s->control;
-
-    case 0x50:  /* DSS_PSA_LCD_REG_1 */
-    case 0x54:  /* DSS_PSA_LCD_REG_2 */
-    case 0x58:  /* DSS_PSA_VIDEO_REG */
-        /* TODO: fake some values when appropriate s->control bits are set */
-        return 0;
-
-    case 0x5c:  /* DSS_STATUS */
-        return 1 + (s->control & 1);
-
-    default:
-        break;
-    }
-    OMAP_BAD_REG(addr);
-    return 0;
-}
-
-static void omap_diss_write(void *opaque, hwaddr addr,
-                            uint64_t value, unsigned size)
-{
-    struct omap_dss_s *s = opaque;
-
-    if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
-        return;
-    }
-
-    switch (addr) {
-    case 0x00:  /* DSS_REVISIONNUMBER */
-    case 0x14:  /* DSS_SYSSTATUS */
-    case 0x50:  /* DSS_PSA_LCD_REG_1 */
-    case 0x54:  /* DSS_PSA_LCD_REG_2 */
-    case 0x58:  /* DSS_PSA_VIDEO_REG */
-    case 0x5c:  /* DSS_STATUS */
-        OMAP_RO_REG(addr);
-        break;
-
-    case 0x10:  /* DSS_SYSCONFIG */
-        if (value & 2)                      /* SOFTRESET */
-            omap_dss_reset(s);
-        s->autoidle = value & 1;
-        break;
-
-    case 0x40:  /* DSS_CONTROL */
-        s->control = value & 0x3dd;
-        break;
-
-    default:
-        OMAP_BAD_REG(addr);
+    if (aligned < 0x400) {
+        return "DSS";
+    } else if (aligned < 0x800) {
+        return "DISPC";
+    } else if (aligned < 0xc00) {
+        return "RFBI";
+    } else {
+        return "VENC";
     }
 }
-
-static const MemoryRegionOps omap_diss_ops = {
-    .read = omap_diss_read,
-    .write = omap_diss_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-};
-
-static uint64_t omap_disc_read(void *opaque, hwaddr addr,
-                               unsigned size)
-{
-    struct omap_dss_s *s = opaque;
-
-    if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
-    }
-
-    switch (addr) {
-    case 0x000: /* DISPC_REVISION */
-        return 0x20;
-
-    case 0x010: /* DISPC_SYSCONFIG */
-        return s->dispc.idlemode;
-
-    case 0x014: /* DISPC_SYSSTATUS */
-        return 1;                       /* RESETDONE */
-
-    case 0x018: /* DISPC_IRQSTATUS */
-        return s->dispc.irqst;
-
-    case 0x01c: /* DISPC_IRQENABLE */
-        return s->dispc.irqen;
-
-    case 0x040: /* DISPC_CONTROL */
-        return s->dispc.control;
-
-    case 0x044: /* DISPC_CONFIG */
-        return s->dispc.config;
-
-    case 0x048: /* DISPC_CAPABLE */
-        return s->dispc.capable;
-
-    case 0x04c: /* DISPC_DEFAULT_COLOR0 */
-        return s->dispc.bg[0];
-    case 0x050: /* DISPC_DEFAULT_COLOR1 */
-        return s->dispc.bg[1];
-    case 0x054: /* DISPC_TRANS_COLOR0 */
-        return s->dispc.trans[0];
-    case 0x058: /* DISPC_TRANS_COLOR1 */
-        return s->dispc.trans[1];
-
-    case 0x05c: /* DISPC_LINE_STATUS */
-        return 0x7ff;
-    case 0x060: /* DISPC_LINE_NUMBER */
-        return s->dispc.line;
-
-    case 0x064: /* DISPC_TIMING_H */
-        return s->dispc.timing[0];
-    case 0x068: /* DISPC_TIMING_V */
-        return s->dispc.timing[1];
-    case 0x06c: /* DISPC_POL_FREQ */
-        return s->dispc.timing[2];
-    case 0x070: /* DISPC_DIVISOR */
-        return s->dispc.timing[3];
-
-    case 0x078: /* DISPC_SIZE_DIG */
-        return ((s->dig.ny - 1) << 16) | (s->dig.nx - 1);
-    case 0x07c: /* DISPC_SIZE_LCD */
-        return ((s->lcd.ny - 1) << 16) | (s->lcd.nx - 1);
-
-    case 0x080: /* DISPC_GFX_BA0 */
-        return s->dispc.l[0].addr[0];
-    case 0x084: /* DISPC_GFX_BA1 */
-        return s->dispc.l[0].addr[1];
-    case 0x088: /* DISPC_GFX_POSITION */
-        return (s->dispc.l[0].posy << 16) | s->dispc.l[0].posx;
-    case 0x08c: /* DISPC_GFX_SIZE */
-        return ((s->dispc.l[0].ny - 1) << 16) | (s->dispc.l[0].nx - 1);
-    case 0x0a0: /* DISPC_GFX_ATTRIBUTES */
-        return s->dispc.l[0].attr;
-    case 0x0a4: /* DISPC_GFX_FIFO_TRESHOLD */
-        return s->dispc.l[0].tresh;
-    case 0x0a8: /* DISPC_GFX_FIFO_SIZE_STATUS */
-        return 256;
-    case 0x0ac: /* DISPC_GFX_ROW_INC */
-        return s->dispc.l[0].rowinc;
-    case 0x0b0: /* DISPC_GFX_PIXEL_INC */
-        return s->dispc.l[0].colinc;
-    case 0x0b4: /* DISPC_GFX_WINDOW_SKIP */
-        return s->dispc.l[0].wininc;
-    case 0x0b8: /* DISPC_GFX_TABLE_BA */
-        return s->dispc.l[0].addr[2];
-
-    case 0x0bc: /* DISPC_VID1_BA0 */
-    case 0x0c0: /* DISPC_VID1_BA1 */
-    case 0x0c4: /* DISPC_VID1_POSITION */
-    case 0x0c8: /* DISPC_VID1_SIZE */
-    case 0x0cc: /* DISPC_VID1_ATTRIBUTES */
-    case 0x0d0: /* DISPC_VID1_FIFO_TRESHOLD */
-    case 0x0d4: /* DISPC_VID1_FIFO_SIZE_STATUS */
-    case 0x0d8: /* DISPC_VID1_ROW_INC */
-    case 0x0dc: /* DISPC_VID1_PIXEL_INC */
-    case 0x0e0: /* DISPC_VID1_FIR */
-    case 0x0e4: /* DISPC_VID1_PICTURE_SIZE */
-    case 0x0e8: /* DISPC_VID1_ACCU0 */
-    case 0x0ec: /* DISPC_VID1_ACCU1 */
-    case 0x0f0 ... 0x140:   /* DISPC_VID1_FIR_COEF, DISPC_VID1_CONV_COEF */
-    case 0x14c: /* DISPC_VID2_BA0 */
-    case 0x150: /* DISPC_VID2_BA1 */
-    case 0x154: /* DISPC_VID2_POSITION */
-    case 0x158: /* DISPC_VID2_SIZE */
-    case 0x15c: /* DISPC_VID2_ATTRIBUTES */
-    case 0x160: /* DISPC_VID2_FIFO_TRESHOLD */
-    case 0x164: /* DISPC_VID2_FIFO_SIZE_STATUS */
-    case 0x168: /* DISPC_VID2_ROW_INC */
-    case 0x16c: /* DISPC_VID2_PIXEL_INC */
-    case 0x170: /* DISPC_VID2_FIR */
-    case 0x174: /* DISPC_VID2_PICTURE_SIZE */
-    case 0x178: /* DISPC_VID2_ACCU0 */
-    case 0x17c: /* DISPC_VID2_ACCU1 */
-    case 0x180 ... 0x1d0:   /* DISPC_VID2_FIR_COEF, DISPC_VID2_CONV_COEF */
-    case 0x1d4: /* DISPC_DATA_CYCLE1 */
-    case 0x1d8: /* DISPC_DATA_CYCLE2 */
-    case 0x1dc: /* DISPC_DATA_CYCLE3 */
-        return 0;
-
-    default:
-        break;
-    }
-    OMAP_BAD_REG(addr);
-    return 0;
-}
-
-static void omap_disc_write(void *opaque, hwaddr addr,
-                            uint64_t value, unsigned size)
-{
-    struct omap_dss_s *s = opaque;
-
-    if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
-        return;
-    }
-
-    switch (addr) {
-    case 0x010: /* DISPC_SYSCONFIG */
-        if (value & 2)                      /* SOFTRESET */
-            omap_dss_reset(s);
-        s->dispc.idlemode = value & 0x301b;
-        break;
-
-    case 0x018: /* DISPC_IRQSTATUS */
-        s->dispc.irqst &= ~value;
-        omap_dispc_interrupt_update(s);
-        break;
-
-    case 0x01c: /* DISPC_IRQENABLE */
-        s->dispc.irqen = value & 0xffff;
-        omap_dispc_interrupt_update(s);
-        break;
-
-    case 0x040: /* DISPC_CONTROL */
-        s->dispc.control = value & 0x07ff9fff;
-        s->dig.enable = (value >> 1) & 1;
-        s->lcd.enable = (value >> 0) & 1;
-        if (value & (1 << 12))          /* OVERLAY_OPTIMIZATION */
-            if (!((s->dispc.l[1].attr | s->dispc.l[2].attr) & 1)) {
-                fprintf(stderr, "%s: Overlay Optimization when no overlay "
-                        "region effectively exists leads to "
-                        "unpredictable behaviour!\n", __func__);
-            }
-        if (value & (1 << 6)) {             /* GODIGITAL */
-            /* XXX: Shadowed fields are:
-             * s->dispc.config
-             * s->dispc.capable
-             * s->dispc.bg[0]
-             * s->dispc.bg[1]
-             * s->dispc.trans[0]
-             * s->dispc.trans[1]
-             * s->dispc.line
-             * s->dispc.timing[0]
-             * s->dispc.timing[1]
-             * s->dispc.timing[2]
-             * s->dispc.timing[3]
-             * s->lcd.nx
-             * s->lcd.ny
-             * s->dig.nx
-             * s->dig.ny
-             * s->dispc.l[0].addr[0]
-             * s->dispc.l[0].addr[1]
-             * s->dispc.l[0].addr[2]
-             * s->dispc.l[0].posx
-             * s->dispc.l[0].posy
-             * s->dispc.l[0].nx
-             * s->dispc.l[0].ny
-             * s->dispc.l[0].tresh
-             * s->dispc.l[0].rowinc
-             * s->dispc.l[0].colinc
-             * s->dispc.l[0].wininc
-             * All they need to be loaded here from their shadow registers.
-             */
-        }
-        if (value & (1 << 5)) {             /* GOLCD */
-             /* XXX: Likewise for LCD here.  */
-        }
-        s->dispc.invalidate = 1;
-        break;
-
-    case 0x044: /* DISPC_CONFIG */
-        s->dispc.config = value & 0x3fff;
-        /* XXX:
-         * bits 2:1 (LOADMODE) reset to 0 after set to 1 and palette loaded
-         * bits 2:1 (LOADMODE) reset to 2 after set to 3 and palette loaded
-         */
-        s->dispc.invalidate = 1;
-        break;
-
-    case 0x048: /* DISPC_CAPABLE */
-        s->dispc.capable = value & 0x3ff;
-        break;
-
-    case 0x04c: /* DISPC_DEFAULT_COLOR0 */
-        s->dispc.bg[0] = value & 0xffffff;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x050: /* DISPC_DEFAULT_COLOR1 */
-        s->dispc.bg[1] = value & 0xffffff;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x054: /* DISPC_TRANS_COLOR0 */
-        s->dispc.trans[0] = value & 0xffffff;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x058: /* DISPC_TRANS_COLOR1 */
-        s->dispc.trans[1] = value & 0xffffff;
-        s->dispc.invalidate = 1;
-        break;
-
-    case 0x060: /* DISPC_LINE_NUMBER */
-        s->dispc.line = value & 0x7ff;
-        break;
-
-    case 0x064: /* DISPC_TIMING_H */
-        s->dispc.timing[0] = value & 0x0ff0ff3f;
-        break;
-    case 0x068: /* DISPC_TIMING_V */
-        s->dispc.timing[1] = value & 0x0ff0ff3f;
-        break;
-    case 0x06c: /* DISPC_POL_FREQ */
-        s->dispc.timing[2] = value & 0x0003ffff;
-        break;
-    case 0x070: /* DISPC_DIVISOR */
-        s->dispc.timing[3] = value & 0x00ff00ff;
-        break;
-
-    case 0x078: /* DISPC_SIZE_DIG */
-        s->dig.nx = ((value >>  0) & 0x7ff) + 1;        /* PPL */
-        s->dig.ny = ((value >> 16) & 0x7ff) + 1;        /* LPP */
-        s->dispc.invalidate = 1;
-        break;
-    case 0x07c: /* DISPC_SIZE_LCD */
-        s->lcd.nx = ((value >>  0) & 0x7ff) + 1;        /* PPL */
-        s->lcd.ny = ((value >> 16) & 0x7ff) + 1;        /* LPP */
-        s->dispc.invalidate = 1;
-        break;
-    case 0x080: /* DISPC_GFX_BA0 */
-        s->dispc.l[0].addr[0] = (hwaddr) value;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x084: /* DISPC_GFX_BA1 */
-        s->dispc.l[0].addr[1] = (hwaddr) value;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x088: /* DISPC_GFX_POSITION */
-        s->dispc.l[0].posx = ((value >>  0) & 0x7ff);       /* GFXPOSX */
-        s->dispc.l[0].posy = ((value >> 16) & 0x7ff);       /* GFXPOSY */
-        s->dispc.invalidate = 1;
-        break;
-    case 0x08c: /* DISPC_GFX_SIZE */
-        s->dispc.l[0].nx = ((value >>  0) & 0x7ff) + 1;     /* GFXSIZEX */
-        s->dispc.l[0].ny = ((value >> 16) & 0x7ff) + 1;     /* GFXSIZEY */
-        s->dispc.invalidate = 1;
-        break;
-    case 0x0a0: /* DISPC_GFX_ATTRIBUTES */
-        s->dispc.l[0].attr = value & 0x7ff;
-        if (value & (3 << 9))
-            fprintf(stderr, "%s: Big-endian pixel format not supported\n",
-                            __func__);
-        s->dispc.l[0].enable = value & 1;
-        s->dispc.l[0].bpp = (value >> 1) & 0xf;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x0a4: /* DISPC_GFX_FIFO_TRESHOLD */
-        s->dispc.l[0].tresh = value & 0x01ff01ff;
-        break;
-    case 0x0ac: /* DISPC_GFX_ROW_INC */
-        s->dispc.l[0].rowinc = value;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x0b0: /* DISPC_GFX_PIXEL_INC */
-        s->dispc.l[0].colinc = value;
-        s->dispc.invalidate = 1;
-        break;
-    case 0x0b4: /* DISPC_GFX_WINDOW_SKIP */
-        s->dispc.l[0].wininc = value;
-        break;
-    case 0x0b8: /* DISPC_GFX_TABLE_BA */
-        s->dispc.l[0].addr[2] = (hwaddr) value;
-        s->dispc.invalidate = 1;
-        break;
-
-    case 0x0bc: /* DISPC_VID1_BA0 */
-    case 0x0c0: /* DISPC_VID1_BA1 */
-    case 0x0c4: /* DISPC_VID1_POSITION */
-    case 0x0c8: /* DISPC_VID1_SIZE */
-    case 0x0cc: /* DISPC_VID1_ATTRIBUTES */
-    case 0x0d0: /* DISPC_VID1_FIFO_TRESHOLD */
-    case 0x0d8: /* DISPC_VID1_ROW_INC */
-    case 0x0dc: /* DISPC_VID1_PIXEL_INC */
-    case 0x0e0: /* DISPC_VID1_FIR */
-    case 0x0e4: /* DISPC_VID1_PICTURE_SIZE */
-    case 0x0e8: /* DISPC_VID1_ACCU0 */
-    case 0x0ec: /* DISPC_VID1_ACCU1 */
-    case 0x0f0 ... 0x140:   /* DISPC_VID1_FIR_COEF, DISPC_VID1_CONV_COEF */
-    case 0x14c: /* DISPC_VID2_BA0 */
-    case 0x150: /* DISPC_VID2_BA1 */
-    case 0x154: /* DISPC_VID2_POSITION */
-    case 0x158: /* DISPC_VID2_SIZE */
-    case 0x15c: /* DISPC_VID2_ATTRIBUTES */
-    case 0x160: /* DISPC_VID2_FIFO_TRESHOLD */
-    case 0x168: /* DISPC_VID2_ROW_INC */
-    case 0x16c: /* DISPC_VID2_PIXEL_INC */
-    case 0x170: /* DISPC_VID2_FIR */
-    case 0x174: /* DISPC_VID2_PICTURE_SIZE */
-    case 0x178: /* DISPC_VID2_ACCU0 */
-    case 0x17c: /* DISPC_VID2_ACCU1 */
-    case 0x180 ... 0x1d0:   /* DISPC_VID2_FIR_COEF, DISPC_VID2_CONV_COEF */
-    case 0x1d4: /* DISPC_DATA_CYCLE1 */
-    case 0x1d8: /* DISPC_DATA_CYCLE2 */
-    case 0x1dc: /* DISPC_DATA_CYCLE3 */
-        break;
-
-    default:
-        OMAP_BAD_REG(addr);
-    }
-}
-
-static const MemoryRegionOps omap_disc_ops = {
-    .read = omap_disc_read,
-    .write = omap_disc_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-};
-
-static void omap_rfbi_transfer_stop(struct omap_dss_s *s)
-{
-    if (!s->rfbi.busy)
-        return;
-
-    /* TODO: in non-Bypass mode we probably need to just deassert the DRQ.  */
-
-    s->rfbi.busy = 0;
-}
-
-static void omap_rfbi_transfer_start(struct omap_dss_s *s)
-{
-    void *data;
-    hwaddr len;
-    hwaddr data_addr;
-    int pitch;
-    static void *bounce_buffer;
-    static hwaddr bounce_len;
-
-    if (!s->rfbi.enable || s->rfbi.busy)
-        return;
-
-    if (s->rfbi.control & (1 << 1)) {               /* BYPASS */
-        /* TODO: in non-Bypass mode we probably need to just assert the
-         * DRQ and wait for DMA to write the pixels.  */
-        qemu_log_mask(LOG_UNIMP, "%s: Bypass mode unimplemented\n", __func__);
-        return;
-    }
-
-    if (!(s->dispc.control & (1 << 11)))            /* RFBIMODE */
-        return;
-    /* TODO: check that LCD output is enabled in DISPC.  */
-
-    s->rfbi.busy = 1;
-
-    len = s->rfbi.pixels * 2;
-
-    data_addr = s->dispc.l[0].addr[0];
-    data = cpu_physical_memory_map(data_addr, &len, false);
-    if (data && len != s->rfbi.pixels * 2) {
-        cpu_physical_memory_unmap(data, len, 0, 0);
-        data = NULL;
-        len = s->rfbi.pixels * 2;
-    }
-    if (!data) {
-        if (len > bounce_len) {
-            bounce_buffer = g_realloc(bounce_buffer, len);
-        }
-        data = bounce_buffer;
-        cpu_physical_memory_read(data_addr, data, len);
-    }
-
-    /* TODO bpp */
-    s->rfbi.pixels = 0;
-
-    /* TODO: negative values */
-    pitch = s->dispc.l[0].nx + (s->dispc.l[0].rowinc - 1) / 2;
-
-    if ((s->rfbi.control & (1 << 2)) && s->rfbi.chip[0])
-        s->rfbi.chip[0]->block(s->rfbi.chip[0]->opaque, 1, data, len, pitch);
-    if ((s->rfbi.control & (1 << 3)) && s->rfbi.chip[1])
-        s->rfbi.chip[1]->block(s->rfbi.chip[1]->opaque, 1, data, len, pitch);
-
-    if (data != bounce_buffer) {
-        cpu_physical_memory_unmap(data, len, 0, len);
-    }
-
-    omap_rfbi_transfer_stop(s);
-
-    /* TODO */
-    s->dispc.irqst |= 1;                    /* FRAMEDONE */
-    omap_dispc_interrupt_update(s);
-}
-
-static uint64_t omap_rfbi_read(void *opaque, hwaddr addr, unsigned size)
-{
-    struct omap_dss_s *s = opaque;
-
-    if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
-    }
-
-    switch (addr) {
-    case 0x00:  /* RFBI_REVISION */
-        return 0x10;
-
-    case 0x10:  /* RFBI_SYSCONFIG */
-        return s->rfbi.idlemode;
-
-    case 0x14:  /* RFBI_SYSSTATUS */
-        return 1 | (s->rfbi.busy << 8);             /* RESETDONE */
-
-    case 0x40:  /* RFBI_CONTROL */
-        return s->rfbi.control;
-
-    case 0x44:  /* RFBI_PIXELCNT */
-        return s->rfbi.pixels;
-
-    case 0x48:  /* RFBI_LINE_NUMBER */
-        return s->rfbi.skiplines;
-
-    case 0x58:  /* RFBI_READ */
-    case 0x5c:  /* RFBI_STATUS */
-        return s->rfbi.rxbuf;
-
-    case 0x60:  /* RFBI_CONFIG0 */
-        return s->rfbi.config[0];
-    case 0x64:  /* RFBI_ONOFF_TIME0 */
-        return s->rfbi.time[0];
-    case 0x68:  /* RFBI_CYCLE_TIME0 */
-        return s->rfbi.time[1];
-    case 0x6c:  /* RFBI_DATA_CYCLE1_0 */
-        return s->rfbi.data[0];
-    case 0x70:  /* RFBI_DATA_CYCLE2_0 */
-        return s->rfbi.data[1];
-    case 0x74:  /* RFBI_DATA_CYCLE3_0 */
-        return s->rfbi.data[2];
-
-    case 0x78:  /* RFBI_CONFIG1 */
-        return s->rfbi.config[1];
-    case 0x7c:  /* RFBI_ONOFF_TIME1 */
-        return s->rfbi.time[2];
-    case 0x80:  /* RFBI_CYCLE_TIME1 */
-        return s->rfbi.time[3];
-    case 0x84:  /* RFBI_DATA_CYCLE1_1 */
-        return s->rfbi.data[3];
-    case 0x88:  /* RFBI_DATA_CYCLE2_1 */
-        return s->rfbi.data[4];
-    case 0x8c:  /* RFBI_DATA_CYCLE3_1 */
-        return s->rfbi.data[5];
-
-    case 0x90:  /* RFBI_VSYNC_WIDTH */
-        return s->rfbi.vsync;
-    case 0x94:  /* RFBI_HSYNC_WIDTH */
-        return s->rfbi.hsync;
-    }
-    OMAP_BAD_REG(addr);
-    return 0;
-}
-
-static void omap_rfbi_write(void *opaque, hwaddr addr,
-                            uint64_t value, unsigned size)
-{
-    struct omap_dss_s *s = opaque;
-
-    if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
-        return;
-    }
-
-    switch (addr) {
-    case 0x10:  /* RFBI_SYSCONFIG */
-        if (value & 2)                      /* SOFTRESET */
-            omap_rfbi_reset(s);
-        s->rfbi.idlemode = value & 0x19;
-        break;
-
-    case 0x40:  /* RFBI_CONTROL */
-        s->rfbi.control = value & 0xf;
-        s->rfbi.enable = value & 1;
-        if (value & (1 << 4) &&                 /* ITE */
-                        !(s->rfbi.config[0] & s->rfbi.config[1] & 0xc))
-            omap_rfbi_transfer_start(s);
-        break;
-
-    case 0x44:  /* RFBI_PIXELCNT */
-        s->rfbi.pixels = value;
-        break;
-
-    case 0x48:  /* RFBI_LINE_NUMBER */
-        s->rfbi.skiplines = value & 0x7ff;
-        break;
-
-    case 0x4c:  /* RFBI_CMD */
-        if ((s->rfbi.control & (1 << 2)) && s->rfbi.chip[0])
-            s->rfbi.chip[0]->write(s->rfbi.chip[0]->opaque, 0, value & 0xffff);
-        if ((s->rfbi.control & (1 << 3)) && s->rfbi.chip[1])
-            s->rfbi.chip[1]->write(s->rfbi.chip[1]->opaque, 0, value & 0xffff);
-        break;
-    case 0x50:  /* RFBI_PARAM */
-        if ((s->rfbi.control & (1 << 2)) && s->rfbi.chip[0])
-            s->rfbi.chip[0]->write(s->rfbi.chip[0]->opaque, 1, value & 0xffff);
-        if ((s->rfbi.control & (1 << 3)) && s->rfbi.chip[1])
-            s->rfbi.chip[1]->write(s->rfbi.chip[1]->opaque, 1, value & 0xffff);
-        break;
-    case 0x54:  /* RFBI_DATA */
-        /* TODO: take into account the format set up in s->rfbi.config[?] and
-         * s->rfbi.data[?], but special-case the most usual scenario so that
-         * speed doesn't suffer.  */
-        if ((s->rfbi.control & (1 << 2)) && s->rfbi.chip[0]) {
-            s->rfbi.chip[0]->write(s->rfbi.chip[0]->opaque, 1, value & 0xffff);
-            s->rfbi.chip[0]->write(s->rfbi.chip[0]->opaque, 1, value >> 16);
-        }
-        if ((s->rfbi.control & (1 << 3)) && s->rfbi.chip[1]) {
-            s->rfbi.chip[1]->write(s->rfbi.chip[1]->opaque, 1, value & 0xffff);
-            s->rfbi.chip[1]->write(s->rfbi.chip[1]->opaque, 1, value >> 16);
-        }
-        if (!-- s->rfbi.pixels)
-            omap_rfbi_transfer_stop(s);
-        break;
-    case 0x58:  /* RFBI_READ */
-        if ((s->rfbi.control & (1 << 2)) && s->rfbi.chip[0])
-            s->rfbi.rxbuf = s->rfbi.chip[0]->read(s->rfbi.chip[0]->opaque, 1);
-        else if ((s->rfbi.control & (1 << 3)) && s->rfbi.chip[1])
-            s->rfbi.rxbuf = s->rfbi.chip[1]->read(s->rfbi.chip[1]->opaque, 1);
-        if (!-- s->rfbi.pixels)
-            omap_rfbi_transfer_stop(s);
-        break;
-
-    case 0x5c:  /* RFBI_STATUS */
-        if ((s->rfbi.control & (1 << 2)) && s->rfbi.chip[0])
-            s->rfbi.rxbuf = s->rfbi.chip[0]->read(s->rfbi.chip[0]->opaque, 0);
-        else if ((s->rfbi.control & (1 << 3)) && s->rfbi.chip[1])
-            s->rfbi.rxbuf = s->rfbi.chip[1]->read(s->rfbi.chip[1]->opaque, 0);
-        if (!-- s->rfbi.pixels)
-            omap_rfbi_transfer_stop(s);
-        break;
-
-    case 0x60:  /* RFBI_CONFIG0 */
-        s->rfbi.config[0] = value & 0x003f1fff;
-        break;
-
-    case 0x64:  /* RFBI_ONOFF_TIME0 */
-        s->rfbi.time[0] = value & 0x3fffffff;
-        break;
-    case 0x68:  /* RFBI_CYCLE_TIME0 */
-        s->rfbi.time[1] = value & 0x0fffffff;
-        break;
-    case 0x6c:  /* RFBI_DATA_CYCLE1_0 */
-        s->rfbi.data[0] = value & 0x0f1f0f1f;
-        break;
-    case 0x70:  /* RFBI_DATA_CYCLE2_0 */
-        s->rfbi.data[1] = value & 0x0f1f0f1f;
-        break;
-    case 0x74:  /* RFBI_DATA_CYCLE3_0 */
-        s->rfbi.data[2] = value & 0x0f1f0f1f;
-        break;
-    case 0x78:  /* RFBI_CONFIG1 */
-        s->rfbi.config[1] = value & 0x003f1fff;
-        break;
-
-    case 0x7c:  /* RFBI_ONOFF_TIME1 */
-        s->rfbi.time[2] = value & 0x3fffffff;
-        break;
-    case 0x80:  /* RFBI_CYCLE_TIME1 */
-        s->rfbi.time[3] = value & 0x0fffffff;
-        break;
-    case 0x84:  /* RFBI_DATA_CYCLE1_1 */
-        s->rfbi.data[3] = value & 0x0f1f0f1f;
-        break;
-    case 0x88:  /* RFBI_DATA_CYCLE2_1 */
-        s->rfbi.data[4] = value & 0x0f1f0f1f;
-        break;
-    case 0x8c:  /* RFBI_DATA_CYCLE3_1 */
-        s->rfbi.data[5] = value & 0x0f1f0f1f;
-        break;
-
-    case 0x90:  /* RFBI_VSYNC_WIDTH */
-        s->rfbi.vsync = value & 0xffff;
-        break;
-    case 0x94:  /* RFBI_HSYNC_WIDTH */
-        s->rfbi.hsync = value & 0xffff;
-        break;
-
-    default:
-        OMAP_BAD_REG(addr);
-    }
-}
-
-static const MemoryRegionOps omap_rfbi_ops = {
-    .read = omap_rfbi_read,
-    .write = omap_rfbi_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-};
-
-static uint64_t omap_venc_read(void *opaque, hwaddr addr,
-                               unsigned size)
-{
-    if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
-    }
-
-    switch (addr) {
-    case 0x00:  /* REV_ID */
-    case 0x04:  /* STATUS */
-    case 0x08:  /* F_CONTROL */
-    case 0x10:  /* VIDOUT_CTRL */
-    case 0x14:  /* SYNC_CTRL */
-    case 0x1c:  /* LLEN */
-    case 0x20:  /* FLENS */
-    case 0x24:  /* HFLTR_CTRL */
-    case 0x28:  /* CC_CARR_WSS_CARR */
-    case 0x2c:  /* C_PHASE */
-    case 0x30:  /* GAIN_U */
-    case 0x34:  /* GAIN_V */
-    case 0x38:  /* GAIN_Y */
-    case 0x3c:  /* BLACK_LEVEL */
-    case 0x40:  /* BLANK_LEVEL */
-    case 0x44:  /* X_COLOR */
-    case 0x48:  /* M_CONTROL */
-    case 0x4c:  /* BSTAMP_WSS_DATA */
-    case 0x50:  /* S_CARR */
-    case 0x54:  /* LINE21 */
-    case 0x58:  /* LN_SEL */
-    case 0x5c:  /* L21__WC_CTL */
-    case 0x60:  /* HTRIGGER_VTRIGGER */
-    case 0x64:  /* SAVID__EAVID */
-    case 0x68:  /* FLEN__FAL */
-    case 0x6c:  /* LAL__PHASE_RESET */
-    case 0x70:  /* HS_INT_START_STOP_X */
-    case 0x74:  /* HS_EXT_START_STOP_X */
-    case 0x78:  /* VS_INT_START_X */
-    case 0x7c:  /* VS_INT_STOP_X__VS_INT_START_Y */
-    case 0x80:  /* VS_INT_STOP_Y__VS_INT_START_X */
-    case 0x84:  /* VS_EXT_STOP_X__VS_EXT_START_Y */
-    case 0x88:  /* VS_EXT_STOP_Y */
-    case 0x90:  /* AVID_START_STOP_X */
-    case 0x94:  /* AVID_START_STOP_Y */
-    case 0xa0:  /* FID_INT_START_X__FID_INT_START_Y */
-    case 0xa4:  /* FID_INT_OFFSET_Y__FID_EXT_START_X */
-    case 0xa8:  /* FID_EXT_START_Y__FID_EXT_OFFSET_Y */
-    case 0xb0:  /* TVDETGP_INT_START_STOP_X */
-    case 0xb4:  /* TVDETGP_INT_START_STOP_Y */
-    case 0xb8:  /* GEN_CTRL */
-    case 0xc4:  /* DAC_TST__DAC_A */
-    case 0xc8:  /* DAC_B__DAC_C */
-        return 0;
-
-    default:
-        break;
-    }
-    OMAP_BAD_REG(addr);
-    return 0;
-}
-
-static void omap_venc_write(void *opaque, hwaddr addr,
-                            uint64_t value, unsigned size)
-{
-    if (size != 4) {
-        omap_badwidth_write32(opaque, addr, size);
-        return;
-    }
-
-    switch (addr) {
-    case 0x08:  /* F_CONTROL */
-    case 0x10:  /* VIDOUT_CTRL */
-    case 0x14:  /* SYNC_CTRL */
-    case 0x1c:  /* LLEN */
-    case 0x20:  /* FLENS */
-    case 0x24:  /* HFLTR_CTRL */
-    case 0x28:  /* CC_CARR_WSS_CARR */
-    case 0x2c:  /* C_PHASE */
-    case 0x30:  /* GAIN_U */
-    case 0x34:  /* GAIN_V */
-    case 0x38:  /* GAIN_Y */
-    case 0x3c:  /* BLACK_LEVEL */
-    case 0x40:  /* BLANK_LEVEL */
-    case 0x44:  /* X_COLOR */
-    case 0x48:  /* M_CONTROL */
-    case 0x4c:  /* BSTAMP_WSS_DATA */
-    case 0x50:  /* S_CARR */
-    case 0x54:  /* LINE21 */
-    case 0x58:  /* LN_SEL */
-    case 0x5c:  /* L21__WC_CTL */
-    case 0x60:  /* HTRIGGER_VTRIGGER */
-    case 0x64:  /* SAVID__EAVID */
-    case 0x68:  /* FLEN__FAL */
-    case 0x6c:  /* LAL__PHASE_RESET */
-    case 0x70:  /* HS_INT_START_STOP_X */
-    case 0x74:  /* HS_EXT_START_STOP_X */
-    case 0x78:  /* VS_INT_START_X */
-    case 0x7c:  /* VS_INT_STOP_X__VS_INT_START_Y */
-    case 0x80:  /* VS_INT_STOP_Y__VS_INT_START_X */
-    case 0x84:  /* VS_EXT_STOP_X__VS_EXT_START_Y */
-    case 0x88:  /* VS_EXT_STOP_Y */
-    case 0x90:  /* AVID_START_STOP_X */
-    case 0x94:  /* AVID_START_STOP_Y */
-    case 0xa0:  /* FID_INT_START_X__FID_INT_START_Y */
-    case 0xa4:  /* FID_INT_OFFSET_Y__FID_EXT_START_X */
-    case 0xa8:  /* FID_EXT_START_Y__FID_EXT_OFFSET_Y */
-    case 0xb0:  /* TVDETGP_INT_START_STOP_X */
-    case 0xb4:  /* TVDETGP_INT_START_STOP_Y */
-    case 0xb8:  /* GEN_CTRL */
-    case 0xc4:  /* DAC_TST__DAC_A */
-    case 0xc8:  /* DAC_B__DAC_C */
-        break;
-
-    default:
-        OMAP_BAD_REG(addr);
-    }
-}
-
-static const MemoryRegionOps omap_venc_ops = {
-    .read = omap_venc_read,
-    .write = omap_venc_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-};
-
-static uint64_t omap_im3_read(void *opaque, hwaddr addr,
-                              unsigned size)
-{
-    if (size != 4) {
-        return omap_badwidth_read32(opaque, addr);
-    }
-
-    switch (addr) {
-    case 0x0a8: /* SBIMERRLOGA */
-    case 0x0b0: /* SBIMERRLOG */
-    case 0x190: /* SBIMSTATE */
-    case 0x198: /* SBTMSTATE_L */
-    case 0x19c: /* SBTMSTATE_H */
-    case 0x1a8: /* SBIMCONFIG_L */
-    case 0x1ac: /* SBIMCONFIG_H */
-    case 0x1f8: /* SBID_L */
-    case 0x1fc: /* SBID_H */
-        return 0;
-
-    default:
-        break;
-    }
-    OMAP_BAD_REG(addr);
-    return 0;
-}
-
-static void omap_im3_write(void *opaque, hwaddr addr,
-                           uint64_t value, unsigned size)
-{
-    if (size != 4) {
-        omap_badwidth_write32(opaque, addr, value);
-        return;
-    }
-
-    switch (addr) {
-    case 0x0b0: /* SBIMERRLOG */
-    case 0x190: /* SBIMSTATE */
-    case 0x198: /* SBTMSTATE_L */
-    case 0x19c: /* SBTMSTATE_H */
-    case 0x1a8: /* SBIMCONFIG_L */
-    case 0x1ac: /* SBIMCONFIG_H */
-        break;
-
-    default:
-        OMAP_BAD_REG(addr);
-    }
-}
-
-static const MemoryRegionOps omap_im3_ops = {
-    .read = omap_im3_read,
-    .write = omap_im3_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-};
-
-struct omap_dss_s *omap_dss_init(struct omap_target_agent_s *ta,
-                MemoryRegion *sysmem,
-                hwaddr l3_base,
-                qemu_irq irq, qemu_irq drq,
-                omap_clk fck1, omap_clk fck2, omap_clk ck54m,
-                omap_clk ick1, omap_clk ick2)
-{
-    struct omap_dss_s *s = g_new0(struct omap_dss_s, 1);
-
-    s->irq = irq;
-    s->drq = drq;
-    omap_dss_reset(s);
-
-    memory_region_init_io(&s->iomem_diss1, NULL, &omap_diss_ops, s, "omap.diss1",
-                          omap_l4_region_size(ta, 0));
-    memory_region_init_io(&s->iomem_disc1, NULL, &omap_disc_ops, s, "omap.disc1",
-                          omap_l4_region_size(ta, 1));
-    memory_region_init_io(&s->iomem_rfbi1, NULL, &omap_rfbi_ops, s, "omap.rfbi1",
-                          omap_l4_region_size(ta, 2));
-    memory_region_init_io(&s->iomem_venc1, NULL, &omap_venc_ops, s, "omap.venc1",
-                          omap_l4_region_size(ta, 3));
-    memory_region_init_io(&s->iomem_im3, NULL, &omap_im3_ops, s,
-                          "omap.im3", 0x1000);
-
-    omap_l4_attach(ta, 0, &s->iomem_diss1);
-    omap_l4_attach(ta, 1, &s->iomem_disc1);
-    omap_l4_attach(ta, 2, &s->iomem_rfbi1);
-    omap_l4_attach(ta, 3, &s->iomem_venc1);
-    memory_region_add_subregion(sysmem, l3_base, &s->iomem_im3);
-
-#if 0
-    s->state = graphic_console_init(omap_update_display,
-                                    omap_invalidate_display, omap_screen_dump, s);
 #endif
 
-    return s;
+static uint64_t omap_dss_read(void *opaque, hwaddr addr, unsigned size)
+{
+    OmapDssState *s = opaque;
+    hwaddr aligned = addr & ~3;
+    uint32_t v;
+
+    switch (aligned) {
+    case DSS_SYSSTATUS:
+    case DISPC_SYSSTATUS:
+    case RFBI_SYSSTATUS:
+        v = s->regs[aligned / 4] | 1;
+        break;
+    default:
+        v = s->regs[aligned / 4];
+        break;
+    }
+
+#if DSS_DEBUG
+    fprintf(stderr, "DSS_DEBUG: READ  %-5s off=0x%03x (abs=0x%08x) "
+            "size=%u -> val=0x%08x\n",
+            omap_dss_block_name(aligned), (unsigned) aligned,
+            (unsigned) (0x48050000 + aligned), size, v);
+#endif
+
+    if (size != 4) {
+        v >>= (addr & 3) << 3;
+    }
+    return v;
 }
 
-void omap_rfbi_attach(struct omap_dss_s *s, int cs, struct rfbi_chip_s *chip)
+static void omap_dss_write(void *opaque, hwaddr addr, uint64_t value,
+                           unsigned size)
 {
-    if (cs < 0 || cs > 1)
-        hw_error("%s: wrong CS %i\n", __func__, cs);
-    s->rfbi.chip[cs] = chip;
+    OmapDssState *s = opaque;
+    hwaddr aligned = addr & ~3;
+    uint32_t v = value;
+
+    if (size != 4) {
+        int shift = (addr & 3) << 3;
+        uint32_t mask = (size == 1 ? 0xff : 0xffff) << shift;
+
+        v = (s->regs[aligned / 4] & ~mask) | ((v << shift) & mask);
+    }
+
+    if (aligned == VENC_F_CONTROL) {
+        v &= ~(1 << 8);
+    }
+
+    if (aligned == DISPC_CONTROL) {
+        /*
+         * GOLCD/GODIGITAL (bits 5/6): real hardware latches the
+         * shadowed DISPC_* registers at the next frame boundary and
+         * clears the bit itself -- software sets it, then polls this
+         * same register waiting for it to clear (TRM SPRUGR0C
+         * 12.5.3.4.2.2's programming flow does exactly this: "Set
+         * GOLCD bit to 1" -> "Read GOLCD bit" -> loop until "GOLCD =
+         * 0x0"). We don't model shadow-register timing at all
+         * (changes already apply immediately), so the only thing
+         * that matters is that this bit doesn't stay stuck: leaving
+         * it set, as a plain store would, means the real driver
+         * busy-waits on it forever. Confirmed as a real, observed
+         * hang via DSS_DEBUG logging -- see
+         * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
+         */
+        v &= ~DISPC_CONTROL_GO_MASK;
+    }
+
+#if DSS_DEBUG
+    fprintf(stderr, "DSS_DEBUG: WRITE %-5s off=0x%03x (abs=0x%08x) "
+            "size=%u val=0x%08x (raw=0x%08x)\n",
+            omap_dss_block_name(aligned), (unsigned) aligned,
+            (unsigned) (0x48050000 + aligned), size, v,
+            (unsigned) value);
+#endif
+
+    s->regs[aligned / 4] = v;
+
+    if (aligned >= DISPC_BASE && aligned < DISPC_BASE + 0x400) {
+        s->invalidate = 1;
+    }
 }
+
+static const MemoryRegionOps omap_dss_ops = {
+    .read = omap_dss_read,
+    .write = omap_dss_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+/*
+ * GFXFORMAT draw functions. Bit layouts are the real TRM SPRUGR0C
+ * section 12.4.2.2 "data memory organization" diagrams for each
+ * format, not guesses. All produce PIXMAN_x8r8g8b8 (the format
+ * qemu_console_resize()'s surface always uses), via rgb_to_pixel32().
+ */
+
+static void draw_gfx_bitmap1_32(void *opaque, uint8_t *d, const uint8_t *s,
+                                int width, int deststep)
+{
+    uint32_t *pal = opaque;
+    uint8_t v = 0;
+    int bit = 0;
+
+    for (; width > 0; width--, d += 4) {
+        if (bit == 0) {
+            v = ldub_p(s++);
+        }
+        ((uint32_t *) d)[0] = pal[(v >> bit) & 1];
+        bit = (bit + 1) & 7;
+    }
+}
+
+static void draw_gfx_bitmap2_32(void *opaque, uint8_t *d, const uint8_t *s,
+                                int width, int deststep)
+{
+    uint32_t *pal = opaque;
+    uint8_t v = 0;
+    int shift = 0;
+
+    for (; width > 0; width--, d += 4) {
+        if (shift == 0) {
+            v = ldub_p(s++);
+        }
+        ((uint32_t *) d)[0] = pal[(v >> shift) & 3];
+        shift = (shift + 2) & 7;
+    }
+}
+
+static void draw_gfx_bitmap4_32(void *opaque, uint8_t *d, const uint8_t *s,
+                                int width, int deststep)
+{
+    uint32_t *pal = opaque;
+    uint8_t v = 0;
+    int shift = 0;
+
+    for (; width > 0; width--, d += 4) {
+        if (shift == 0) {
+            v = ldub_p(s++);
+        }
+        ((uint32_t *) d)[0] = pal[(v >> shift) & 0xf];
+        shift ^= 4;
+    }
+}
+
+static void draw_gfx_bitmap8_32(void *opaque, uint8_t *d, const uint8_t *s,
+                                int width, int deststep)
+{
+    uint32_t *pal = opaque;
+
+    do {
+        ((uint32_t *) d)[0] = pal[ldub_p(s)];
+        s++;
+        d += 4;
+    } while (--width);
+}
+
+static void draw_gfx_rgb12_32(void *opaque, uint8_t *d, const uint8_t *s,
+                              int width, int deststep)
+{
+    uint16_t v;
+    uint8_t r, g, b;
+
+    do {
+        v = lduw_le_p(s);
+        r = ((v >> 8) & 0xf) << 4;
+        g = ((v >> 4) & 0xf) << 4;
+        b = (v & 0xf) << 4;
+        ((uint32_t *) d)[0] = rgb_to_pixel32(r, g, b);
+        s += 2;
+        d += 4;
+    } while (--width);
+}
+
+static void draw_gfx_argb16_32(void *opaque, uint8_t *d, const uint8_t *s,
+                               int width, int deststep)
+{
+    uint16_t v;
+    uint8_t r, g, b;
+
+    do {
+        v = lduw_le_p(s);
+        r = ((v >> 10) & 0x1f) << 3;
+        g = ((v >> 5) & 0x1f) << 3;
+        b = (v & 0x1f) << 3;
+        ((uint32_t *) d)[0] = rgb_to_pixel32(r, g, b);
+        s += 2;
+        d += 4;
+    } while (--width);
+}
+
+static void draw_gfx_rgb16_32(void *opaque, uint8_t *d, const uint8_t *s,
+                              int width, int deststep)
+{
+    uint16_t v;
+    uint8_t r, g, b;
+
+    do {
+        v = lduw_le_p(s);
+        r = (v >> 8) & 0xf8;
+        g = (v >> 3) & 0xfc;
+        b = (v << 3) & 0xf8;
+        ((uint32_t *) d)[0] = rgb_to_pixel32(r, g, b);
+        s += 2;
+        d += 4;
+    } while (--width);
+}
+
+static void draw_gfx_rgbx_32(void *opaque, uint8_t *d, const uint8_t *s,
+                             int width, int deststep)
+{
+    /*
+     * RGB24-unpacked-in-32-bit and ARGB32: low 3 bytes are B,G,R in
+     * that order -- the same byte layout PIXMAN_x8r8g8b8 uses on a
+     * little-endian host, so just drop the top byte (alpha/padding;
+     * this fork never blends).
+     */
+    do {
+        uint32_t v = ldl_le_p(s);
+        ((uint32_t *) d)[0] = v & 0x00ffffff;
+        s += 4;
+        d += 4;
+    } while (--width);
+}
+
+static void draw_gfx_rgb24packed_32(void *opaque, uint8_t *d,
+                                    const uint8_t *s, int width,
+                                    int deststep)
+{
+    do {
+        ((uint32_t *) d)[0] = rgb_to_pixel32(s[2], s[1], s[0]);
+        s += 3;
+        d += 4;
+    } while (--width);
+}
+
+static void draw_gfx_bgrx_le_32(void *opaque, uint8_t *d, const uint8_t *s,
+                                int width, int deststep)
+{
+    /* RGBA32 and RGBx32: both place R,G,B in bytes 3,2,1 (LE), with
+     * byte 0 either alpha or padding -- ignored either way. */
+    do {
+        ((uint32_t *) d)[0] = rgb_to_pixel32(s[3], s[2], s[1]);
+        s += 4;
+        d += 4;
+    } while (--width);
+}
+
+static void omap_dss_load_clut(OmapDssState *s, uint32_t *clut, int n)
+{
+    uint8_t buf[256 * 4];
+    hwaddr base = s->regs[DISPC_GFX_TABLE_BA / 4];
+    int i;
+
+    physical_memory_read(base, buf, n * 4);
+    for (i = 0; i < n; i++) {
+        clut[i] = rgb_to_pixel32(buf[i * 4 + 2], buf[i * 4 + 1],
+                                 buf[i * 4 + 0]);
+    }
+}
+
+static bool omap_dss_gfx_update(void *opaque)
+{
+    OmapDssState *s = opaque;
+    DisplaySurface *surface;
+    drawfn draw_line;
+    uint32_t attr, size, rowinc, pixinc;
+    uint32_t clut[256];
+    int width, height, format, bpp_bits;
+    int step, linesize, first, last;
+    hwaddr base;
+
+    if (!(s->regs[DISPC_CONTROL / 4] & 1)) {
+        return true;                    /* LCDENABLE clear */
+    }
+
+    attr = s->regs[DISPC_GFX_ATTRIBUTES / 4];
+    if (!(attr & 1)) {
+        return true;                    /* GFXENABLE clear */
+    }
+
+    format = (attr >> 1) & 0xf;
+    switch (format) {
+    case 0x0:
+        omap_dss_load_clut(s, clut, 2);
+        draw_line = draw_gfx_bitmap1_32;
+        bpp_bits = 1;
+        break;
+    case 0x1:
+        omap_dss_load_clut(s, clut, 4);
+        draw_line = draw_gfx_bitmap2_32;
+        bpp_bits = 2;
+        break;
+    case 0x2:
+        omap_dss_load_clut(s, clut, 16);
+        draw_line = draw_gfx_bitmap4_32;
+        bpp_bits = 4;
+        break;
+    case 0x3:
+        omap_dss_load_clut(s, clut, 256);
+        draw_line = draw_gfx_bitmap8_32;
+        bpp_bits = 8;
+        break;
+    case 0x4:
+        draw_line = draw_gfx_rgb12_32;
+        bpp_bits = 16;
+        break;
+    case 0x5:
+        draw_line = draw_gfx_argb16_32;
+        bpp_bits = 16;
+        break;
+    case 0x6:
+        draw_line = draw_gfx_rgb16_32;
+        bpp_bits = 16;
+        break;
+    case 0x8:
+    case 0xc:
+        draw_line = draw_gfx_rgbx_32;
+        bpp_bits = 32;
+        break;
+    case 0x9:
+        draw_line = draw_gfx_rgb24packed_32;
+        bpp_bits = 24;
+        break;
+    case 0xd:
+    case 0xe:
+        draw_line = draw_gfx_bgrx_le_32;
+        bpp_bits = 32;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP,
+                     "omap_dss: unsupported DISPC_GFX_ATTRIBUTES "
+                     "GFXFORMAT 0x%x\n", format);
+        return true;
+    }
+
+    size = s->regs[DISPC_GFX_SIZE / 4];
+    width = (size & 0x7ff) + 1;
+    height = ((size >> 16) & 0x7ff) + 1;
+
+    surface = qemu_console_surface(s->con);
+    if (width != surface_width(surface) || height != surface_height(surface)) {
+        qemu_console_resize(s->con, width, height);
+        surface = qemu_console_surface(s->con);
+        s->invalidate = 1;
+    }
+
+    pixinc = s->regs[DISPC_GFX_PIXEL_INC / 4];
+    if (pixinc != 1) {
+        qemu_log_mask(LOG_UNIMP,
+                     "omap_dss: DISPC_GFX_PIXEL_INC=0x%x unsupported, "
+                     "treating pixels as contiguous\n", pixinc);
+    }
+
+    rowinc = s->regs[DISPC_GFX_ROW_INC / 4];
+    step = (width * bpp_bits) / 8 + (rowinc ? rowinc - 1 : 0);
+    linesize = surface_stride(surface);
+
+    base = s->regs[DISPC_GFX_BA0 / 4];
+    if (s->invalidate) {
+        framebuffer_update_memory_section(&s->fbsection, s->sysmem, base,
+                                          height, step);
+    }
+
+    first = 0;
+    framebuffer_update_display(surface, &s->fbsection, width, height,
+                               step, linesize, 0, s->invalidate,
+                               draw_line, clut, &first, &last);
+
+    if (first >= 0) {
+        qemu_console_update(s->con, 0, first, width, last - first + 1);
+    }
+    s->invalidate = 0;
+
+    return true;
+}
+
+static void omap_dss_invalidate_display(void *opaque)
+{
+    OmapDssState *s = opaque;
+    s->invalidate = 1;
+}
+
+static const GraphicHwOps omap_dss_hw_ops = {
+    .invalidate = omap_dss_invalidate_display,
+    .gfx_update = omap_dss_gfx_update,
+};
+
+static void omap_dss_reset(DeviceState *dev)
+{
+    OmapDssState *s = OMAP_DSS(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    s->regs[DISPC_GFX_ROW_INC / 4] = 1;
+    s->regs[DISPC_GFX_PIXEL_INC / 4] = 1;
+    s->invalidate = 1;
+}
+
+static void omap_dss_realize(DeviceState *dev, Error **errp)
+{
+    OmapDssState *s = OMAP_DSS(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    sysbus_init_irq(sbd, &s->irq);
+    memory_region_init_io(&s->iomem, OBJECT(dev), &omap_dss_ops, s,
+                          "omap_dss", OMAP_DSS_REGION_SIZE);
+    sysbus_init_mmio(sbd, &s->iomem);
+
+    s->sysmem = get_system_memory();
+    s->con = qemu_graphic_console_create(dev, 0, &omap_dss_hw_ops, s);
+}
+
+static void omap_dss_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = omap_dss_realize;
+    device_class_set_legacy_reset(dc, omap_dss_reset);
+    dc->user_creatable = false;
+}
+
+static const TypeInfo omap_dss_info = {
+    .name          = TYPE_OMAP_DSS,
+    .parent        = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(OmapDssState),
+    .class_init    = omap_dss_class_init,
+};
+
+static void omap_dss_register_types(void)
+{
+    type_register_static(&omap_dss_info);
+}
+
+type_init(omap_dss_register_types)
