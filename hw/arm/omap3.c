@@ -4488,13 +4488,49 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
      */
 
     /*
-     * GPIO deliberately not wired up: hw/gpio/omap_gpio.c in this QEMU
-     * version only implements the OMAP1 GPIO block (TYPE_OMAP1_GPIO);
-     * the OMAP2/3 6-bank GPIO device the 2014 source expected
-     * ("omap2-gpio") was never ported back and isn't needed for the
-     * actual goal here (serial console + USB testing).
+     * OMAP2/3 6-bank GPIO ("omap2-gpio"), ported into hw/gpio/omap_gpio.c
+     * (2026-12-03) from the qemu-linaro 2014.01 source this whole board
+     * is derived from -- previously just s->gpio = NULL (see LOG.md,
+     * 2026-12-03, for why: a guest read of GPIO6, during X-loader/MLO,
+     * before QNX's own console even comes up, was faulting/hanging once
+     * ignore_memory_transaction_failures was turned off to debug a
+     * separate McSPI issue).
      */
-    s->gpio = NULL;
+    s->gpio = qdev_new(TYPE_OMAP2_GPIO);
+    omap2_gpio_set_mpu_model(OMAP2_GPIO(s->gpio), s->mpu_model);
+    omap2_gpio_set_iclk(OMAP2_GPIO(s->gpio), omap_findclk(s, "omap3_wkup_l4_iclk"));
+    omap2_gpio_set_fclk(OMAP2_GPIO(s->gpio), 0, omap_findclk(s, "omap3_wkup_32k_fclk"));
+    omap2_gpio_set_fclk(OMAP2_GPIO(s->gpio), 1, omap_findclk(s, "omap3_per_32k_fclk"));
+    omap2_gpio_set_fclk(OMAP2_GPIO(s->gpio), 2, omap_findclk(s, "omap3_per_32k_fclk"));
+    omap2_gpio_set_fclk(OMAP2_GPIO(s->gpio), 3, omap_findclk(s, "omap3_per_32k_fclk"));
+    omap2_gpio_set_fclk(OMAP2_GPIO(s->gpio), 4, omap_findclk(s, "omap3_per_32k_fclk"));
+    omap2_gpio_set_fclk(OMAP2_GPIO(s->gpio), 5, omap_findclk(s, "omap3_per_32k_fclk"));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->gpio), &error_fatal);
+    busdev = SYS_BUS_DEVICE(s->gpio);
+    sysbus_connect_irq(busdev, 0,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO1_MPU_IRQ));
+    sysbus_connect_irq(busdev, 3,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO2_MPU_IRQ));
+    sysbus_connect_irq(busdev, 6,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO3_MPU_IRQ));
+    sysbus_connect_irq(busdev, 9,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO4_MPU_IRQ));
+    sysbus_connect_irq(busdev, 12,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO5_MPU_IRQ));
+    sysbus_connect_irq(busdev, 15,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_GPIO6_MPU_IRQ));
+    sysbus_mmio_map(busdev, 0,
+                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO1), 0));
+    sysbus_mmio_map(busdev, 1,
+                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO2), 0));
+    sysbus_mmio_map(busdev, 2,
+                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO3), 0));
+    sysbus_mmio_map(busdev, 3,
+                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO4), 0));
+    sysbus_mmio_map(busdev, 4,
+                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO5), 0));
+    sysbus_mmio_map(busdev, 5,
+                    omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_GPIO6), 0));
 
     omap_tap_init(omap3_l4ta_init(s->l4, L4A_TAP), s);
 

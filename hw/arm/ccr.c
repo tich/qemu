@@ -122,7 +122,19 @@ static void ccr_machine_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "GM CCR MyLink head unit (AM3517)";
     mc->init = ccr_init;
-    mc->ignore_memory_transaction_failures = true;
+    /*
+     * Was `true` since this board file's very first commit (copied from
+     * the BeagleBoard-derived code it's based on). Set to `false`
+     * (2026-12-03) -- this port still has several peripherals
+     * deliberately unmapped (GPIO, McSPI, display; see comments in
+     * ccr_init() and omap3_mpu_init()), and silently returning zero for
+     * any access to them was masking real guest-visible failures behind
+     * silent infinite hangs (see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03) instead
+     * of a real external abort QNX could report. Revisit per-board if
+     * this proves too noisy once more peripherals are modeled.
+     */
+    mc->ignore_memory_transaction_failures = false;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
 }
 

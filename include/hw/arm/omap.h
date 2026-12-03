@@ -106,6 +106,18 @@ DECLARE_INSTANCE_CHECKER(Omap1GpioState, OMAP1_GPIO,
 /* TODO: clock framework (see above) */
 void omap_gpio_set_clk(Omap1GpioState *gpio, omap_clk clk);
 
+#define TYPE_OMAP2_GPIO "omap2-gpio"
+typedef struct Omap2GpioState Omap2GpioState;
+DECLARE_INSTANCE_CHECKER(Omap2GpioState, OMAP2_GPIO,
+                         TYPE_OMAP2_GPIO)
+
+/* mpu_model must be set before realize; it picks the module count (4 for
+ * omap2420, 5 for omap2430, 6 for omap3430 and later) and bank revision. */
+void omap2_gpio_set_mpu_model(Omap2GpioState *gpio, int mpu_model);
+/* TODO: clock framework (see above) */
+void omap2_gpio_set_iclk(Omap2GpioState *gpio, omap_clk clk);
+void omap2_gpio_set_fclk(Omap2GpioState *gpio, int i, omap_clk clk);
+
 /*
  * Common IRQ numbers for level 1 interrupt handler
  * See /usr/include/asm-arm/arch-omap/irqs.h in Linux.
