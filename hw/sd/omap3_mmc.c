@@ -28,6 +28,7 @@
 #include "qapi/error.h"
 #include "system/block-backend.h"
 #include "hw/core/qdev-properties.h"
+#include "qemu/timer.h"
 
 /* debug levels:
    0 - no debug
@@ -104,7 +105,59 @@ typedef struct OMAP3MMCState {
     int ddir;
     int transfer;
     int stop;
+
+    /*
+     * EXPERIMENTAL (2026-12-02): real hardware has nonzero CMD->CC
+     * and data-phase-complete propagation latency; this model
+     * previously made both visible fully synchronously within the
+     * same guest store instruction that triggered them. That gave
+     * the guest's own driver zero chance to finish any bookkeeping
+     * between issuing a command and the completion landing --
+     * confirmed (by elimination from the real devb-mmcsd-pasa-ccr
+     * binary's own decompiled logic plus the observed register
+     * trace, not just theorized) to race mmc_create_threads(), which
+     * writes hba->xfer_state = 1 only *after* the call that sends
+     * the first CMD0 returns. If that assignment loses the race,
+     * mmc_process_interrupt() reads xfer_state != 1 and silently
+     * drops the completion instead of re-driving mmc_powerup() for
+     * CMD8.
+     *
+     * First attempt deferred only the IRQ assertion (qemu_set_irq)
+     * while setting s->stat's CC/CTO bit synchronously -- didn't
+     * test anything, since the real driver polls STAT directly right
+     * after issuing a command and always observed the already-set
+     * bit immediately. Second attempt deferred the STAT/PSTATE bits
+     * themselves via per-call pending_* fields applied in a timer
+     * callback -- fixed CMD0->CMD8 progression, but devb-mmcsd-pasa-ccr
+     * stalled again later, right after its first real multi-block
+     * read's CMD12, because omap3_mmc_fifolevel_update() has its own,
+     * separate synchronous STAT_TC-on-completion write that the
+     * driver polls directly too -- a second instance of the exact
+     * same bug, in a different function, that piecemeal bit-deferral
+     * couldn't have been chased indefinitely.
+     *
+     * This settled on deferring entry into the processing itself
+     * (omap3_mmc_command() as a whole from the MMCHS_CMD write
+     * handler; the "mark data phase done" tail of
+     * omap3_mmc_fifolevel_update() similarly) rather than hunting
+     * down every individual completion-bit write site -- everything
+     * that function does, including bits not yet identified as part
+     * of this bug, now naturally happens "late" with nothing to defer
+     * piecemeal. Deferred only when the driver has actually enabled
+     * the relevant completion interrupt (checked at dispatch time):
+     * a driver doing synchronous/polling work (confirmed true of
+     * MLO's own SD reads, which built this board's whole boot flow
+     * before devb-mmcsd-pasa-ccr ever runs) isn't depending on
+     * interrupt timing at all, so it still gets immediate completion,
+     * exactly as before this whole investigation.
+     */
+    QEMUTimer *cmd_timer;
+    QEMUTimer *tc_timer;
+    bool pending_tc_aborted;
 } OMAP3MMCState;
+
+/* See cmd_timer/tc_timer comment above. */
+#define MMC_CC_DELAY_NS (100 * 1000)
 
 /* Bit names for STAT/IC/IE registers */
 #define STAT_CC (1 << 0)
@@ -191,10 +244,63 @@ typedef enum
 } omap3_sd_rsp_type_t;
 
 static void omap3_mmc_command(OMAP3MMCState *host);
+static void omap3_mmc_transfer(OMAP3MMCState *host);
+static void omap3_mmc_fifolevel_update(OMAP3MMCState *host);
 
 static void omap3_mmc_interrupts_update(OMAP3MMCState *s)
 {
     qemu_set_irq(s->irq, !!(s->stat & s->ie & s->ise));
+}
+
+static void omap3_mmc_cmd_timer_cb(void *opaque)
+{
+    OMAP3MMCState *s = (OMAP3MMCState *)opaque;
+
+    omap3_mmc_command(s);
+    omap3_mmc_transfer(s);
+    omap3_mmc_fifolevel_update(s);
+    omap3_mmc_interrupts_update(s);
+}
+
+/* See tc_timer comment on the struct. */
+static void omap3_mmc_apply_tc(OMAP3MMCState *host)
+{
+    bool aborted = host->pending_tc_aborted;
+
+    host->pending_tc_aborted = false;
+    TRACE2("transfer %s", aborted ? "aborted --> complete" : "complete");
+    host->stat |= STAT_TC;
+    if (host->cmd & 0x04) { /* ACEN */
+        host->stop = 0x0cc30000;
+        aborted = true;
+    }
+    if (aborted) {
+        host->cmd = host->stop;
+        host->stop = 0;
+        /*
+         * See cmd_timer comment on the struct: this auto-generated
+         * stop command (ACMD12/ACEN, or a driver-issued mid-transfer
+         * stop) is a *new* command dispatch, not part of applying
+         * this already-deferred TC -- it needs the exact same gate
+         * the MMCHS_CMD write handler applies, or it bypasses the
+         * deferral entirely (found happening in practice: CMD18 with
+         * ACEN set completed its own auto-CMD12 synchronously here
+         * even with the delay working correctly everywhere else).
+         */
+        if (host->ie & (STAT_CC | STAT_CTO)) {
+            timer_mod(host->cmd_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                      + MMC_CC_DELAY_NS);
+        } else {
+            omap3_mmc_command(host);
+        }
+    }
+    omap3_mmc_interrupts_update(host);
+}
+
+static void omap3_mmc_tc_timer_cb(void *opaque)
+{
+    omap3_mmc_apply_tc((OMAP3MMCState *)opaque);
 }
 
 static void omap3_mmc_fifolevel_update(OMAP3MMCState *host)
@@ -203,9 +309,6 @@ static void omap3_mmc_fifolevel_update(OMAP3MMCState *host)
 
     if ((host->cmd & (1 << 21))) { /* DP */
         if (host->ddir) {
-            TRACE2("receive, dma=%d, fifo_len=%d bytes",
-                   host->cmd & 1, host->fifo_len * 4);
-            
             /* omap3_mmc_transfer ensures we always have data in FIFO
                during receive as long as all data has not been transferred -
                NOTE that the actual transfer may be finished already (i.e.
@@ -261,19 +364,20 @@ static void omap3_mmc_fifolevel_update(OMAP3MMCState *host)
             host->pstate &= ~0x0c00;               /* BRE | BWE */
             host->stat &= ~(STAT_BRR | STAT_BWR);
             if (state != ongoing) {
-                TRACE2("transfer %s", 
-                       state == ready
-                       ? "complete"
-                       : "aborted --> complete");
-                host->stat |= STAT_TC;
-                if (host->cmd & 0x04) {            /* ACEN */
-                    host->stop = 0x0cc30000;
-                    state = aborted;
-                }
-                if (state == aborted) {
-                    host->cmd = host->stop;
-                    host->stop = 0;
-                    omap3_mmc_command(host);
+                /*
+                 * See tc_timer comment on the struct: this "data
+                 * phase done" signal is polled directly by the real
+                 * driver exactly like CC/CTO is, and must not become
+                 * visible before the interrupt path would see it
+                 * when the driver is relying on TC's interrupt.
+                 */
+                host->pending_tc_aborted = (state == aborted);
+                if (host->ie & STAT_TC) {
+                    timer_mod(host->tc_timer,
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                              + MMC_CC_DELAY_NS);
+                } else {
+                    omap3_mmc_apply_tc(host);
                 }
             }
         }
@@ -301,17 +405,12 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
         return;
     
     if (host->ddir) {
-        TRACE2("begin, %d blocks (%d bytes/block) left to receive, %d bytes in FIFO",
-               (host->cmd & 2) ? host->nblk_counter : 1,
-               host->blk & 0x7ff, 
-               host->fifo_len * 4);
         while (host->blen_counter && host->fifo_len < 255) {
             for (i = 0, x = 0; i < 32 && host->blen_counter; i += 8, host->blen_counter--)
                 x |= sdbus_read_byte(&host->sdbus) << i;
             host->fifo[(host->fifo_start + host->fifo_len) & 0xff] = x;
             host->fifo_len++;
         }
-        TRACE2("end, %d bytes in FIFO:", host->fifo_len * 4);
 #if MMC_DEBUG_LEVEL>1
         for (i = 0; i < host->fifo_len; ) {
             fprintf(stderr, "%s: [0x%03x] ", __FUNCTION__, i * 4);
@@ -328,7 +427,6 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
         }
 #endif
     } else {
-        TRACE2("%d bytes left to transmit in current block", host->blen_counter);
         while (host->blen_counter && host->fifo_len) {
             for (i = 0; i < 32 && host->blen_counter; i += 8, host->blen_counter--)
                 sdbus_write_byte(&host->sdbus, (host->fifo[host->fifo_start] >> i) & 0xff);
@@ -341,8 +439,6 @@ static void omap3_mmc_transfer(OMAP3MMCState *host)
     if (!host->blen_counter) {
         if (host->cmd & 2) /* BCE */
             host->nblk_counter--;
-        TRACE2("block done, %d blocks left",
-               (host->cmd & (1 << 5)) ? host->nblk_counter : 0);
         host->blen_counter = host->blk & 0x7ff;
         if (!(host->cmd & (1 << 5)) /* MSBS */
             || !host->nblk_counter) {
@@ -368,8 +464,6 @@ static void omap3_mmc_command(OMAP3MMCState *s)
            s->blk, s->fifo_start, s->fifo_len);
 
     if ((s->con & 2) && !cmd) { /* INIT and CMD0 */
-        s->stat   |= STAT_CC;
-        s->pstate &= 0xfffffffe;
         /*
          * This is the same real completion/interrupt source as the
          * normal CMD0 path below (TRM: CC is bit 0 of MMCHS_IE/
@@ -378,12 +472,16 @@ static void omap3_mmc_command(OMAP3MMCState *s)
          * blocks on the interrupt for it, rather than polling STAT
          * directly, would never see this completion without this
          * call, hanging here permanently before ever reaching the
-         * real CMD0 this stream is supposed to precede.
+         * real CMD0 this stream is supposed to precede. (The
+         * cmd_timer comment on the struct covers why this whole
+         * function, not just this bit, is what's deferred now.)
          */
+        s->stat |= STAT_CC;
+        s->pstate &= ~0x00000001;
         omap3_mmc_interrupts_update(s);
         return;
     }
-    
+
     if (dp) {
         s->fifo_start = 0;
         s->fifo_len = 0;
@@ -469,7 +567,7 @@ static void omap3_mmc_command(OMAP3MMCState *s)
         qemu_irq_lower(s->dma[0]);
         qemu_irq_lower(s->dma[1]);
     }
-    
+
     if (rspstatus & mask & s->csre) {
         s->stat |= STAT_CERR;
         s->pstate &= ~0x306; /* RTA | WTA | DLA | DATI */
@@ -486,7 +584,6 @@ static void omap3_mmc_command(OMAP3MMCState *s)
             s->stat |= STAT_TC;
         }
     }
-    s->stat |= timeout ? STAT_CTO : STAT_CC;
     /*
      * Real command completion (CC) or timeout (CTO) is an interrupt
      * source (TRM: MMCHS_IE/MMCHS_ISE bits 0 and 16 respectively), and
@@ -498,8 +595,11 @@ static void omap3_mmc_command(OMAP3MMCState *s)
      * call. MLO's own SD reads happen to poll STAT directly and so
      * never exercised this gap; this port's CMD0 reaching STAT_CC
      * without ever raising the interrupt line was silently fine for
-     * MLO and silently broken for every other driver.
+     * MLO and silently broken for every other driver. (The cmd_timer
+     * comment on the struct covers why this whole function is what's
+     * deferred now, not just this bit.)
      */
+    s->stat |= timeout ? STAT_CTO : STAT_CC;
     omap3_mmc_interrupts_update(s);
 }
 
@@ -709,6 +809,7 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
             TRACE2("CMD = %08x", value);
             if (!sdbus_get_inserted(&s->sdbus)) {
                 s->stat |= STAT_CTO;
+                omap3_mmc_interrupts_update(s);
             } else {
                 /* TODO: writing to bits 0-15 should have no effect during
                    an active data transfer */
@@ -716,14 +817,31 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
                     && (((value >> 24) & 0x3f) == 12
                         || ((value >> 24) & 0x3f) == 52)) {
                     s->stop = value & 0x3ffb0037;
+                    omap3_mmc_transfer(s);
+                    omap3_mmc_fifolevel_update(s);
+                    omap3_mmc_interrupts_update(s);
                 } else {
                     s->cmd = value & 0x3ffb0037;
-                    omap3_mmc_command(s);
+                    /*
+                     * See cmd_timer comment on the struct: only defer
+                     * when the driver has actually enabled the
+                     * completion interrupt it would be racing against --
+                     * a polling driver (MLO) isn't depending on
+                     * interrupt timing and keeps getting immediate
+                     * completion, exactly as before this investigation.
+                     */
+                    if (s->ie & (STAT_CC | STAT_CTO)) {
+                        timer_mod(s->cmd_timer,
+                                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                                  + MMC_CC_DELAY_NS);
+                    } else {
+                        omap3_mmc_command(s);
+                        omap3_mmc_transfer(s);
+                        omap3_mmc_fifolevel_update(s);
+                        omap3_mmc_interrupts_update(s);
+                    }
                 }
-                omap3_mmc_transfer(s);
-                omap3_mmc_fifolevel_update(s);
             }
-            omap3_mmc_interrupts_update(s);
             break;
         case 0x120:
             omap3_mmc_fifo_write(DEVICE(s), value);
@@ -833,6 +951,8 @@ static void omap3_mmc_realize(DeviceState *dev, Error **errp)
                           "omap3_mmc", 0x1000);
     sysbus_init_mmio(sbd, &s->iomem);
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, dev, "sd-bus");
+    s->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, omap3_mmc_cmd_timer_cb, s);
+    s->tc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, omap3_mmc_tc_timer_cb, s);
 }
 
 static void omap3_mmc_class_init(ObjectClass *klass, const void *data)
