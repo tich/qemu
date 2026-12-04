@@ -56,6 +56,17 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 
+/*
+ * Set to 1 to trace every real I2C bus transaction (START address +
+ * direction + ACK/NACK result) to stderr, tagged by bus number
+ * (I2C_DEBUG: i2c<N> ...). Added 2026-12-03 to investigate whether
+ * userspace is stuck polling/probing for a peripheral this port
+ * doesn't model on I2C2/I2C3 (both buses have zero devices attached
+ * -- see hw/arm/omap3.c, only I2C1 has twl4030 wired up), per explicit
+ * user request. Off by default.
+ */
+#define OMAP_I2C_DEBUG 0
+
 struct OMAPI2CState {
     SysBusDevice parent_obj;
 
@@ -65,6 +76,7 @@ struct OMAPI2CState {
     I2CBus *bus;
 
     uint8_t revision;
+    uint8_t bus_id;     /* 1/2/3, for OMAP_I2C_DEBUG tagging only */
     void *iclk;
     void *fclk;
 
@@ -515,6 +527,12 @@ static void omap_i2c_write(void *opaque, hwaddr addr,
         if ((value & (1 << 15)) && value & (1 << 0)) {      /* STT */
             nack = !!i2c_start_transfer(s->bus, s->addr[1], /* SA */
                             (~value >> 9) & 1);             /* TRX */
+#if OMAP_I2C_DEBUG
+            fprintf(stderr, "I2C_DEBUG: i2c%d START addr=0x%02x %s -> %s\n",
+                    s->bus_id, s->addr[1],
+                    (value & (1 << 9)) ? "write" : "read",
+                    nack ? "NACK" : "ACK");
+#endif
             s->stat |= nack << 1;                           /* NACK */
             s->control &= ~(1 << 0);                        /* STT */
             s->fifo = 0;
@@ -728,6 +746,7 @@ void omap_i2c_set_fclk(OMAPI2CState *i2c, omap_clk clk)
 
 static const Property omap_i2c_properties[] = {
     DEFINE_PROP_UINT8("revision", OMAPI2CState, revision, 0),
+    DEFINE_PROP_UINT8("bus-id", OMAPI2CState, bus_id, 0),
 };
 
 static void omap_i2c_class_init(ObjectClass *klass, const void *data)

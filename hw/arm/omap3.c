@@ -4727,6 +4727,7 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
 
     s->i2c[0] = qdev_new(TYPE_OMAP_I2C);
     qdev_prop_set_uint8(s->i2c[0], "revision", i);
+    qdev_prop_set_uint8(s->i2c[0], "bus-id", 1);
     omap_i2c_set_iclk(OMAP_I2C(s->i2c[0]), omap_findclk(s, "omap3_i2c1_iclk"));
     omap_i2c_set_fclk(OMAP_I2C(s->i2c[0]), omap_findclk(s, "omap3_i2c1_fclk"));
     busdev = SYS_BUS_DEVICE(s->i2c[0]);
@@ -4738,6 +4739,7 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
 
     s->i2c[1] = qdev_new(TYPE_OMAP_I2C);
     qdev_prop_set_uint8(s->i2c[1], "revision", i);
+    qdev_prop_set_uint8(s->i2c[1], "bus-id", 2);
     omap_i2c_set_iclk(OMAP_I2C(s->i2c[1]), omap_findclk(s, "omap3_i2c2_iclk"));
     omap_i2c_set_fclk(OMAP_I2C(s->i2c[1]), omap_findclk(s, "omap3_i2c2_fclk"));
     busdev = SYS_BUS_DEVICE(s->i2c[1]);
@@ -4749,6 +4751,7 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
 
     s->i2c[2] = qdev_new(TYPE_OMAP_I2C);
     qdev_prop_set_uint8(s->i2c[2], "revision", i);
+    qdev_prop_set_uint8(s->i2c[2], "bus-id", 3);
     omap_i2c_set_iclk(OMAP_I2C(s->i2c[2]), omap_findclk(s, "omap3_i2c3_iclk"));
     omap_i2c_set_fclk(OMAP_I2C(s->i2c[2]), omap_findclk(s, "omap3_i2c3_fclk"));
     busdev = SYS_BUS_DEVICE(s->i2c[2]);
