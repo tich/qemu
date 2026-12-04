@@ -50,10 +50,30 @@
  *   immediately, not on the next vertical blank as real silicon does.
  * - DISPC_GFX_PIXEL_INC != 1 (non-contiguous pixels) isn't supported
  *   -- logged once (LOG_UNIMP) and treated as contiguous.
- * - No real IRQ generation (FRAMEDONE/VSYNC etc.) -- DISPC_IRQSTATUS/
- *   IRQENABLE are plain stores. If a driver ever blocks waiting for a
- *   DSS interrupt rather than polling, it will hang; not observed in
- *   `omap_mode_init()`'s decompile.
+ * - DISPC interrupt generation (FRAMEDONE/VSYNC/PROGRAMMEDLINENUMBER)
+ *   is real but frame-boundary-granularity, not scanline-accurate: a
+ *   single periodic timer, running only while DISPC_CONTROL LCDENABLE
+ *   is set, fires all three of FRAMEDONE/VSYNC/PROGRAMMEDLINENUMBER
+ *   into DISPC_IRQSTATUS together once per frame (real hardware fires
+ *   PROGRAMMEDLINENUMBER when the scanline counter reaches
+ *   DISPC_LINE_NUMBER specifically, and VSYNC/FRAMEDONE at the actual
+ *   vsync/frame-end points -- distinct moments within a frame, not
+ *   simultaneous). The frame period itself is a fixed 60Hz
+ *   approximation, not derived from DISPC_TIMING_H/V/DIVISOR's real
+ *   pixel clock -- doing that accurately would need the DSS/PRCM
+ *   clock-source tree (DPLL4, CM_CLKSEL_DSS, etc.), which this fork
+ *   doesn't model. IRQENABLE gates the actual IRQ line (real
+ *   semantics); IRQSTATUS is real write-1-to-clear. Verified this
+ *   actually changes guest behavior (DISPC_IRQSTATUS gets read and
+ *   ack'd for the first time ever in this investigation's boot
+ *   captures, and the prior eternal register-poll loop disappears --
+ *   see investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03).
+ *   NOT confirmed to be what gates `SS_RVC`'s VID1_ATTRIBUTES.
+ *   VIDENABLE ever getting set, though -- that was this session's
+ *   working hypothesis and it turned out wrong: with this interrupt
+ *   now firing for real, VIDENABLE still never gets set and the guest
+ *   disables DISPC_IRQENABLE again after a few ticks. Whatever
+ *   actually gates VIDENABLE is still unknown -- see LOG.md.
  * - CLUT (BITMAP1/2/4/8) palette entry format in memory (pointed to
  *   by DISPC_GFX_TABLE_BA) is *assumed* to match the TRM's RGB24
  *   "unpacked in 32-bit container" layout (byte0=B,1=G,2=R,3=unused)
@@ -69,9 +89,11 @@
  */
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
 #include "hw/arm/omap.h"
 #include "qapi/error.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "framebuffer.h"
@@ -82,12 +104,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(OmapDssState, OMAP_DSS)
 
 #define OMAP_DSS_REGION_SIZE 0x1000
 
+/* Fixed frame-rate approximation -- see file header comment. */
+#define OMAP_DSS_FRAME_PERIOD_NS (NANOSECONDS_PER_SECOND / 60)
+
 struct OmapDssState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
     qemu_irq irq;
     uint32_t regs[OMAP_DSS_REGION_SIZE / 4];
+    QEMUTimer *frame_timer;
 
     MemoryRegion *sysmem;
     MemoryRegionSection fbsection;
@@ -98,7 +124,13 @@ struct OmapDssState {
 #define DSS_SYSSTATUS           0x014
 #define DISPC_BASE              0x400
 #define DISPC_SYSSTATUS         0x414
+#define DISPC_IRQSTATUS         0x418
+#define DISPC_IRQENABLE         0x41c
+#define DISPC_IRQ_FRAMEDONE            (1 << 0)
+#define DISPC_IRQ_VSYNC                (1 << 1)
+#define DISPC_IRQ_PROGRAMMEDLINENUMBER (1 << 5)
 #define DISPC_CONTROL           0x440
+#define DISPC_CONTROL_LCDENABLE (1 << 0)
 #define DISPC_CONTROL_GO_MASK   ((1 << 5) | (1 << 6))  /* GOLCD, GODIGITAL */
 #define DISPC_GFX_BA0            0x480
 #define DISPC_GFX_SIZE           0x48c
@@ -132,6 +164,35 @@ static const char *omap_dss_block_name(hwaddr aligned)
     }
 }
 #endif
+
+/*
+ * Real semantics: IRQENABLE gates which pending IRQSTATUS bits
+ * actually drive the physical interrupt line (status bits latch
+ * regardless of enable -- TRM: "the register indicates the source of
+ * the interrupt," independent of IRQENABLE). Call after any write
+ * that can change either register, or from the frame timer.
+ */
+static void omap_dss_update_irq(OmapDssState *s)
+{
+    uint32_t pending = s->regs[DISPC_IRQSTATUS / 4] & s->regs[DISPC_IRQENABLE / 4];
+
+    qemu_set_irq(s->irq, pending != 0);
+}
+
+static void omap_dss_frame_tick(void *opaque)
+{
+    OmapDssState *s = opaque;
+
+    s->regs[DISPC_IRQSTATUS / 4] |= DISPC_IRQ_FRAMEDONE | DISPC_IRQ_VSYNC |
+                                     DISPC_IRQ_PROGRAMMEDLINENUMBER;
+    omap_dss_update_irq(s);
+
+    if (s->regs[DISPC_CONTROL / 4] & DISPC_CONTROL_LCDENABLE) {
+        timer_mod(s->frame_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  OMAP_DSS_FRAME_PERIOD_NS);
+    }
+}
 
 static uint64_t omap_dss_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -181,6 +242,24 @@ static void omap_dss_write(void *opaque, hwaddr addr, uint64_t value,
         v &= ~(1 << 8);
     }
 
+    if (aligned == DISPC_IRQSTATUS) {
+        /*
+         * TRM SPRUGR0C 12.7.3.9 Table 12-159: "A write of 1 to a given
+         * bit resets the bit" (write-1-to-clear, not a plain store).
+         * We never set any status bit ourselves (no real IRQ
+         * generation -- see file header), so in this boot the only
+         * way a bit is ever 1 is if the guest itself just wrote it
+         * that way; without this, that write would read back as
+         * "still pending" instead of clearing, same class of bug as
+         * the GOLCD-not-self-clearing one below. Not observed to
+         * matter yet (nothing in this boot capture ever reads
+         * DISPC_IRQSTATUS back -- see
+         * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03),
+         * but correct either way and free to get right.
+         */
+        v = s->regs[aligned / 4] & ~v;
+    }
+
     if (aligned == DISPC_CONTROL) {
         /*
          * GOLCD/GODIGITAL (bits 5/6): real hardware latches the
@@ -198,6 +277,23 @@ static void omap_dss_write(void *opaque, hwaddr addr, uint64_t value,
          * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03.
          */
         v &= ~DISPC_CONTROL_GO_MASK;
+
+        /*
+         * Real DISPC only generates FRAMEDONE/VSYNC/PROGRAMMEDLINENUMBER
+         * while it's actually scanning out a panel -- start/stop the
+         * frame timer on LCDENABLE's edges rather than running it
+         * unconditionally, so a guest that never enables the LCD
+         * never sees a DSS interrupt (matches real hardware, and
+         * avoids firing into a device state nothing has initialized
+         * yet).
+         */
+        if (v & DISPC_CONTROL_LCDENABLE) {
+            timer_mod(s->frame_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      OMAP_DSS_FRAME_PERIOD_NS);
+        } else {
+            timer_del(s->frame_timer);
+        }
     }
 
 #if DSS_DEBUG
@@ -213,6 +309,8 @@ static void omap_dss_write(void *opaque, hwaddr addr, uint64_t value,
     if (aligned >= DISPC_BASE && aligned < DISPC_BASE + 0x400) {
         s->invalidate = 1;
     }
+
+    omap_dss_update_irq(s);
 }
 
 static const MemoryRegionOps omap_dss_ops = {
@@ -529,6 +627,11 @@ static void omap_dss_reset(DeviceState *dev)
     s->regs[DISPC_GFX_ROW_INC / 4] = 1;
     s->regs[DISPC_GFX_PIXEL_INC / 4] = 1;
     s->invalidate = 1;
+
+    if (s->frame_timer) {
+        timer_del(s->frame_timer);
+    }
+    qemu_set_irq(s->irq, 0);
 }
 
 static void omap_dss_realize(DeviceState *dev, Error **errp)
@@ -540,6 +643,8 @@ static void omap_dss_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->iomem, OBJECT(dev), &omap_dss_ops, s,
                           "omap_dss", OMAP_DSS_REGION_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);
+
+    s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, omap_dss_frame_tick, s);
 
     s->sysmem = get_system_memory();
     s->con = qemu_graphic_console_create(dev, 0, &omap_dss_hw_ops, s);

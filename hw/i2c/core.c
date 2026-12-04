@@ -12,6 +12,7 @@
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
+#include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/main-loop.h"
 #include "trace.h"
@@ -148,6 +149,20 @@ static int i2c_do_start_transfer(I2CBus *bus, uint8_t address,
     }
 
     if (QLIST_EMPTY(&bus->current_devs)) {
+        /*
+         * No device on this bus matched the address at all -- distinct
+         * from a real, modeled device choosing to NACK. Surfacing this
+         * (rather than the silent NACK a real unresponsive address
+         * would also produce) flags a genuinely unmodeled peripheral,
+         * same spirit as this project's other "no device modeled
+         * here" diagnostics (e.g. omap_gpmc.c's CS0 read warning).
+         * Gated on LOG_UNIMP, already part of this project's standard
+         * boot invocation (-d invalid_mem,guest_errors,unimp), so it
+         * shows up automatically without a separate debug flag.
+         */
+        qemu_log_mask(LOG_UNIMP,
+                      "i2c: no device at address 0x%02x on bus \"%s\"\n",
+                      address, bus->qbus.name ? bus->qbus.name : "<unnamed>");
         return 1;
     }
 
