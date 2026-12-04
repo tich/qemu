@@ -4516,6 +4516,56 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     sysbus_mmio_map(SYS_BUS_DEVICE(s->sgx), 0, 0x50000000);
 
     /*
+     * McBSP (Multichannel Buffered Serial Port, the I2S-class audio-
+     * codec interface) -- see hw/misc/omap3_mcbsp.c's file comment for
+     * the full derivation: this is a real register model (not just a
+     * plain store), including genuine SDMA DRQ-line generation on the
+     * real fixed per-instance sync numbers (same `omap3_sdma_drq()`
+     * mechanism MMC's DMA lines use below), since `io-audio`'s actual
+     * job -- moving sample data -- genuinely depends on it, not just
+     * on `mcbsp_init` surviving. See
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03,
+     * "io-audio / McBSP".
+     */
+    {
+        static const hwaddr mcbsp_base[5] = {
+            0x48074000, 0x49022000, 0x49024000, 0x49026000, 0x48096000,
+        };
+        static const int mcbsp_irq[5] = {
+            OMAP_INT_3XXX_MCBSP1_IRQ, OMAP_INT_3XXX_MCBSP2_IRQ,
+            OMAP_INT_3XXX_MCBSP3_IRQ, OMAP_INT_3XXX_MCBSP4_IRQ,
+            OMAP_INT_3XXX_MCBSP5_IRQ,
+        };
+        static const int mcbsp_tx_sync[5] = {
+            OMAP3XXX_DMA_MCBSP1_TX, OMAP3XXX_DMA_MCBSP2_TX,
+            OMAP3XXX_DMA_MCBSP3_TX, OMAP3XXX_DMA_MCBSP4_TX,
+            OMAP3XXX_DMA_MCBSP5_TX,
+        };
+        static const int mcbsp_rx_sync[5] = {
+            OMAP3XXX_DMA_MCBSP1_RX, OMAP3XXX_DMA_MCBSP2_RX,
+            OMAP3XXX_DMA_MCBSP3_RX, OMAP3XXX_DMA_MCBSP4_RX,
+            OMAP3XXX_DMA_MCBSP5_RX,
+        };
+        int i;
+
+        for (i = 0; i < 5; i++) {
+            SysBusDevice *mcbsp_sbd;
+
+            s->mcbsp[i] = qdev_new(TYPE_OMAP3_MCBSP);
+            s->mcbsp[i]->id = g_strdup_printf("mcbsp%d", i + 1);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(s->mcbsp[i]), &error_fatal);
+            mcbsp_sbd = SYS_BUS_DEVICE(s->mcbsp[i]);
+            sysbus_connect_irq(mcbsp_sbd, 0,
+                               qdev_get_gpio_in(s->ih[0], mcbsp_irq[i]));
+            sysbus_connect_irq(mcbsp_sbd, 1,
+                               omap3_sdma_drq(s->sdma, mcbsp_tx_sync[i]));
+            sysbus_connect_irq(mcbsp_sbd, 2,
+                               omap3_sdma_drq(s->sdma, mcbsp_rx_sync[i]));
+            sysbus_mmio_map(mcbsp_sbd, 0, mcbsp_base[i]);
+        }
+    }
+
+    /*
      * OMAP2/3 6-bank GPIO ("omap2-gpio"), ported into hw/gpio/omap_gpio.c
      * (2026-12-03) from the qemu-linaro 2014.01 source this whole board
      * is derived from -- previously just s->gpio = NULL (see LOG.md,
