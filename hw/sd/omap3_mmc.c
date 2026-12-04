@@ -35,7 +35,7 @@
    1 - print non-fatal errors
    2 - print out all commands in processing order
    3 - dump all register accesses and buffer management */
-#define MMC_DEBUG_LEVEL 1
+#define MMC_DEBUG_LEVEL 0
 
 #if MMC_DEBUG_LEVEL>0
 #define TRACE(fmt,...) fprintf(stderr, "%s: " fmt "\n", \

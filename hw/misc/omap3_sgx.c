@@ -235,7 +235,7 @@ struct Omap3SgxState {
  * debug instrumentation convention (same pattern as DSS_DEBUG in
  * hw/display/omap_dss.c).
  */
-#define SGX_DEBUG 1
+#define SGX_DEBUG 0
 
 #define EUR_CR_CLKGATECTL        0x000  /* see milestone 4.5 in file comment */
 #define EUR_CR_CORE_REVISION     0x014

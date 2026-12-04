@@ -27,6 +27,22 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 
+/*
+ * Set to 1 to trace INTC_MIR/_SET/_CLEAR writes on the OMAP2/3 INTC
+ * (omap2_inth_write()) -- which global IRQ lines go from masked to
+ * unmasked or back, i.e. the closest hardware-visible proxy for "a
+ * handler is (or isn't) expected for this vector." The INTC itself
+ * has no visibility into whether a real ISR exists in guest memory,
+ * only whether the line is unmasked -- but no sane OS unmasks a line
+ * before installing its handler, so this is a reasonable stand-in.
+ * Global IRQ number = bank_no * 32 + bit; cross-reference against
+ * OMAP_INT_3XXX_* in include/hw/arm/omap.h. Added 2026-12-03 to
+ * investigate why nothing appears on screen, per explicit user
+ * request. Same convention as SGX_DEBUG/OMAP_I2C_DEBUG/etc. elsewhere
+ * in this port. Off by default.
+ */
+#define INTC_DEBUG 0
+
 /* Interrupt Handlers */
 struct omap_intr_handler_bank_s {
     uint32_t irqs;
@@ -405,6 +421,24 @@ static uint64_t omap2_inth_read(void *opaque, hwaddr addr, unsigned size)
     return 0;
 }
 
+#if INTC_DEBUG
+static void omap_intc_debug_mask_change(int bank_no, uint32_t old_mask,
+                                        uint32_t new_mask)
+{
+    uint32_t changed = old_mask ^ new_mask;
+    int bit;
+
+    while ((bit = ctz32(changed)) != 32) {
+        int irq = bank_no * 32 + bit;
+        bool now_enabled = !(new_mask & (1u << bit));
+        fprintf(stderr, "INTC_DEBUG: IRQ %d (bank %d, bit %d) %s\n",
+                irq, bank_no, bit,
+                now_enabled ? "UNMASKED (enabled)" : "MASKED (disabled)");
+        changed &= ~(1u << bit);
+    }
+}
+#endif
+
 static void omap2_inth_write(void *opaque, hwaddr addr,
                              uint64_t value, unsigned size)
 {
@@ -460,16 +494,25 @@ static void omap2_inth_write(void *opaque, hwaddr addr,
 
     /* Per-bank registers */
     case 0x84: /* INTC_MIR */
+#if INTC_DEBUG
+        omap_intc_debug_mask_change(bank_no, bank->mask, value);
+#endif
         bank->mask = value;
         omap_inth_update(s, 0);
         omap_inth_update(s, 1);
         return;
     case 0x88: /* INTC_MIR_CLEAR */
+#if INTC_DEBUG
+        omap_intc_debug_mask_change(bank_no, bank->mask, bank->mask & ~value);
+#endif
         bank->mask &= ~value;
         omap_inth_update(s, 0);
         omap_inth_update(s, 1);
         return;
     case 0x8c: /* INTC_MIR_SET */
+#if INTC_DEBUG
+        omap_intc_debug_mask_change(bank_no, bank->mask, bank->mask | value);
+#endif
         bank->mask |= value;
         return;
     case 0x90: /* INTC_ISR_SET */

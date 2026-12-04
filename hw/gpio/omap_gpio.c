@@ -28,6 +28,18 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 
+/*
+ * Set to 1 to trace, per OMAP2/3 GPIO module, which pins are
+ * configured to raise an interrupt (GPIO_IRQENABLE1/2 and the
+ * SET/CLEARIRQENABLE1/2 aliases that modify them) and which edge/
+ * level condition triggers each (GPIO_RISINGDETECT/FALLINGDETECT/
+ * LEVELDETECT0/1) -- added 2026-12-03 to investigate why nothing
+ * appears on screen, per explicit user request. Same convention as
+ * SGX_DEBUG/OMAP_I2C_DEBUG/TVP5150_DEBUG/etc. elsewhere in this port.
+ * Off by default.
+ */
+#define OMAP_GPIO_DEBUG 0
+
 struct omap_gpio_s {
     qemu_irq irq;
     qemu_irq handler[16];
@@ -263,6 +275,7 @@ struct omap2_gpio_s {
     uint32_t ints[2];
     uint32_t debounce;
     uint8_t delay;
+    uint8_t module_id;   /* index into Omap2GpioState.modules[], for OMAP_GPIO_DEBUG */
 };
 
 struct Omap2GpioState {
@@ -325,6 +338,16 @@ static inline void omap2_gpio_module_int(struct omap2_gpio_s *s, int line)
     s->ints[1] |= 1 << line;
     omap2_gpio_module_int_update(s, 1);
     omap2_gpio_module_wake(s, line);
+#if OMAP_GPIO_DEBUG
+    fprintf(stderr,
+            "OMAP_GPIO_DEBUG: module %d pin %d edge latched -- "
+            "ints[0]=0x%08x mask[0]=0x%08x (mpu irq %s) "
+            "ints[1]=0x%08x mask[1]=0x%08x (dsp irq %s)\n",
+            s->module_id, line, s->ints[0], s->mask[0],
+            (s->ints[0] & s->mask[0]) ? "ASSERTED" : "still low",
+            s->ints[1], s->mask[1],
+            (s->ints[1] & s->mask[1]) ? "ASSERTED" : "still low");
+#endif
 }
 
 static void omap2_gpio_set(void *opaque, int line, int level)
@@ -361,6 +384,18 @@ static void omap2_gpio_module_reset(struct omap2_gpio_s *s)
     s->debounce = 0;
     s->delay = 0;
 }
+
+#if OMAP_GPIO_DEBUG
+static void omap_gpio_debug_dump(struct omap2_gpio_s *s, const char *reg)
+{
+    fprintf(stderr,
+            "OMAP_GPIO_DEBUG: module %d (%s write): IRQENABLE1=0x%08x "
+            "IRQENABLE2=0x%08x RISINGDETECT=0x%08x FALLINGDETECT=0x%08x "
+            "LEVELDETECT0=0x%08x LEVELDETECT1=0x%08x OE=0x%08x\n",
+            s->module_id, reg, s->mask[0], s->mask[1], s->edge[0],
+            s->edge[1], s->level[0], s->level[1], s->dir);
+}
+#endif
 
 static uint64_t omap2_gpio_module_read(void *opaque, hwaddr addr,
                                        unsigned size)
@@ -536,6 +571,9 @@ static void omap2_gpio_module_write(void *opaque, hwaddr addr,
     case 0x1c:	/* GPIO_IRQENABLE1 */
         s->mask[0] = value;
         omap2_gpio_module_int_update(s, 0);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "IRQENABLE1");
+#endif
         break;
 
     case 0x20:	/* GPIO_WAKEUPENABLE */
@@ -552,6 +590,9 @@ static void omap2_gpio_module_write(void *opaque, hwaddr addr,
     case 0x2c:	/* GPIO_IRQENABLE2 */
         s->mask[1] = value;
         omap2_gpio_module_int_update(s, 1);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "IRQENABLE2");
+#endif
         break;
 
     case 0x30:	/* GPIO_CTRL */
@@ -580,20 +621,32 @@ static void omap2_gpio_module_write(void *opaque, hwaddr addr,
         s->level[0] = value;
         omap2_gpio_module_level_update(s, 0);
         omap2_gpio_module_level_update(s, 1);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "LEVELDETECT0");
+#endif
         break;
 
     case 0x44:	/* GPIO_LEVELDETECT1 */
         s->level[1] = value;
         omap2_gpio_module_level_update(s, 0);
         omap2_gpio_module_level_update(s, 1);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "LEVELDETECT1");
+#endif
         break;
 
     case 0x48:	/* GPIO_RISINGDETECT */
         s->edge[0] = value;
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "RISINGDETECT");
+#endif
         break;
 
     case 0x4c:	/* GPIO_FALLINGDETECT */
         s->edge[1] = value;
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "FALLINGDETECT");
+#endif
         break;
 
     case 0x50:	/* GPIO_DEBOUNCENABLE */
@@ -607,21 +660,33 @@ static void omap2_gpio_module_write(void *opaque, hwaddr addr,
     case 0x60:	/* GPIO_CLEARIRQENABLE1 */
         s->mask[0] &= ~value;
         omap2_gpio_module_int_update(s, 0);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "CLEARIRQENABLE1");
+#endif
         break;
 
     case 0x64:	/* GPIO_SETIRQENABLE1 */
         s->mask[0] |= value;
         omap2_gpio_module_int_update(s, 0);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "SETIRQENABLE1");
+#endif
         break;
 
     case 0x70:	/* GPIO_CLEARIRQENABLE2 */
         s->mask[1] &= ~value;
         omap2_gpio_module_int_update(s, 1);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "CLEARIRQENABLE2");
+#endif
         break;
 
     case 0x74:	/* GPIO_SETIREQNEABLE2 */
         s->mask[1] |= value;
         omap2_gpio_module_int_update(s, 1);
+#if OMAP_GPIO_DEBUG
+        omap_gpio_debug_dump(s, "SETIRQENABLE2");
+#endif
         break;
 
     case 0x80:	/* GPIO_CLEARWKUENA */
@@ -790,6 +855,7 @@ static void omap2_gpio_realize(DeviceState *dev, Error **errp)
             return;
         }
         m->revision = (s->mpu_model < omap3430) ? 0x18 : 0x25;
+        m->module_id = i;
         m->handler = &s->handler[i * 32];
         sysbus_init_irq(sbd, &m->irq[0]); /* mpu irq */
         sysbus_init_irq(sbd, &m->irq[1]); /* dsp irq */
