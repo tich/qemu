@@ -109,6 +109,18 @@ static void ccr_init(MachineState *machine)
                               NULL, NULL);
 
     /*
+     * TPS6507x PMIC (ADC sub-block only) on I2C3 at 0x48 -- this
+     * board's real `SS_TSI` process (/mp/apps/SS_TSI) continuously
+     * polls this bus/address's ADC registers (not a touch controller
+     * -- two earlier guesses, TSC2007 and ADS7828, were both ruled
+     * out by decompiling SS_TSI and checking the real datasheets; see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03,
+     * "TPS6507x ADC identification confirmed" entry for the full,
+     * register-exact validation).
+     */
+    i2c_slave_create_simple(omap_i2c_bus(s->cpu->i2c[2]), "tps6507x-adc", 0x48);
+
+    /*
      * Deliberately no I2C DDC/EDID monitor stub here (unlike
      * beagle.c), and no DSS/display attach -- see the comment in
      * omap3_mpu_init() (hw/arm/omap3.c) for why display support isn't
