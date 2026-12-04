@@ -126,6 +126,9 @@ DECLARE_INSTANCE_CHECKER(Omap2GpioState, OMAP2_GPIO,
 /* hw/misc/omap3_usbotg.c */
 #define TYPE_OMAP3_USBOTG "omap3-usbotg"
 
+/* hw/misc/omap3_vpfe.c */
+#define TYPE_OMAP3_VPFE "omap3-vpfe"
+
 /* mpu_model must be set before realize; it picks the module count (4 for
  * omap2420, 5 for omap2430, 6 for omap3430 and later) and bank revision. */
 void omap2_gpio_set_mpu_model(Omap2GpioState *gpio, int mpu_model);
@@ -518,6 +521,7 @@ struct omap_mpu_state_s {
     DeviceState *sgx;
     DeviceState *mcbsp[5];
     DeviceState *usbotg;
+    DeviceState *vpfe;
 
     struct omap_eac_s *eac;
     MemoryRegion bootrom;
@@ -773,7 +777,13 @@ void omap_badwidth_write32(void *opaque, hwaddr addr,
 /* IRQ85 is reserved */
 #define OMAP_INT_3XXX_MMC2_IRQ		86 /* MMC/SD module 2 */
 #define OMAP_INT_3XXX_MPU_ICR_IRQ   87 /* MPU ICR */
-#define OMAP_INT_3XXX_D2DFRINT      88 /* 3G coprocessor */
+/* "D2DFRINT / 3G coprocessor" is this vector's plain-OMAP3530 meaning;
+ * AM3517 (this board) repurposes it for VPFE instead (TRM SPRUGR0C's
+ * interrupt table, "M_IRQ_88 CCDC_VD0_INT") -- same per-variant
+ * vector-reuse situation as IRQ71. Kept the old name as an alias since
+ * nothing in this port actually uses it. */
+#define OMAP_INT_3XXX_D2DFRINT      88 /* 3G coprocessor (OMAP3530 only) */
+#define OMAP_INT_3XXX_CCDC_VD0_IRQ  88 /* AM3517 VPFE interrupt 0 */
 #define OMAP_INT_3XXX_MCBSP3_IRQ_TX 89 /* MCBSP module 3 transmit */
 #define OMAP_INT_3XXX_MCBSP3_IRQ_RX 90 /* MCBSP module 3 receive */
 #define OMAP_INT_3XXX_MCSPI3_IRQ    91 /* MCSPI module 3 */

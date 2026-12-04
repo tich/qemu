@@ -4584,6 +4584,32 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     sysbus_mmio_map(SYS_BUS_DEVICE(s->usbotg), 0, 0x5c040000);
 
     /*
+     * AM3517 Video Processing Front End (VPFE, camera capture
+     * front-end) -- see hw/misc/omap3_vpfe.c's file comment. Per
+     * explicit user instruction this is a deliberate plain register
+     * stub, not a real implementation: the only consumer in this port
+     * is `SS_RVC` (rear-view camera), and real RVC functionality is
+     * explicitly not wanted. Base 0x5c040000's sibling at 0x5c060000
+     * is a literal in SS_RVC's own binary (unlike io-audio/io-usb's
+     * config-driven base addresses). IRQ: TRM's AM3517 interrupt table
+     * puts VPFE on vectors 88/92/93 (CCDC_VD0/1/2_INT), but 92/93 are
+     * already claimed by the existing (pre-AM3517-work) `omap3_hsusb_otg`
+     * wiring above using OMAP3530-only vector names
+     * (OMAP_INT_3XXX_HSUSB_MC/DMA) that the AM3517 table reassigns to
+     * VPFE's VD1/VD2 -- a pre-existing conflict not touched/resolved
+     * here (out of scope for this stub; see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03,
+     * "io-usb" entry). Only VD0 (vector 88, otherwise-unused on this
+     * board) is wired, which is sufficient since this stub never
+     * asserts any interrupt anyway.
+     */
+    s->vpfe = qdev_new(TYPE_OMAP3_VPFE);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->vpfe), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(s->vpfe), 0,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_CCDC_VD0_IRQ));
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->vpfe), 0, 0x5c060000);
+
+    /*
      * OMAP2/3 6-bank GPIO ("omap2-gpio"), ported into hw/gpio/omap_gpio.c
      * (2026-12-03) from the qemu-linaro 2014.01 source this whole board
      * is derived from -- previously just s->gpio = NULL (see LOG.md,
