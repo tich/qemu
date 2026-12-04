@@ -177,6 +177,7 @@ system_ss.add(when: 'CONFIG_CCR', if_true: files(
   'omap3_vpfe.c',
   'twl4030.c',
   'tps6507x_adc.c',
+  'tvp5150.c',
   'omap_sdrc.c',
   'omap_gpmc.c',
   'omap_l4.c',

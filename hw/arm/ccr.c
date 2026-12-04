@@ -121,6 +121,18 @@ static void ccr_init(MachineState *machine)
     i2c_slave_create_simple(omap_i2c_bus(s->cpu->i2c[2]), "tps6507x-adc", 0x48);
 
     /*
+     * TVP5150 composite video decoder on I2C1 at 0x5c -- this board's
+     * real `SS_RVC` ("Rear View Camera") process continuously NACKs
+     * writing to this bus/address at boot (the user asked whether it
+     * could be an MPR121 capacitive touch sensor instead; decompiling
+     * SS_RVC and checking the real TVP5150 datasheet ruled that out
+     * and confirmed this chip and address exactly -- see
+     * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03,
+     * "I2C1 device identified: TVP5150, not MPR121" entry).
+     */
+    i2c_slave_create_simple(omap_i2c_bus(s->cpu->i2c[0]), "tvp5150", 0x5c);
+
+    /*
      * Deliberately no I2C DDC/EDID monitor stub here (unlike
      * beagle.c), and no DSS/display attach -- see the comment in
      * omap3_mpu_init() (hw/arm/omap3.c) for why display support isn't
