@@ -173,6 +173,7 @@ system_ss.add(when: 'CONFIG_CCR', if_true: files(
   'omap3_boot.c',
   'omap3_sgx.c',
   'omap3_mcbsp.c',
+  'omap3_usbotg.c',
   'twl4030.c',
   'omap_sdrc.c',
   'omap_gpmc.c',

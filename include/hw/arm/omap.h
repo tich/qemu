@@ -123,6 +123,9 @@ DECLARE_INSTANCE_CHECKER(Omap2GpioState, OMAP2_GPIO,
 /* hw/misc/omap3_mcbsp.c */
 #define TYPE_OMAP3_MCBSP "omap3-mcbsp"
 
+/* hw/misc/omap3_usbotg.c */
+#define TYPE_OMAP3_USBOTG "omap3-usbotg"
+
 /* mpu_model must be set before realize; it picks the module count (4 for
  * omap2420, 5 for omap2430, 6 for omap3430 and later) and bank revision. */
 void omap2_gpio_set_mpu_model(Omap2GpioState *gpio, int mpu_model);
@@ -514,6 +517,7 @@ struct omap_mpu_state_s {
     DeviceState *dss;
     DeviceState *sgx;
     DeviceState *mcbsp[5];
+    DeviceState *usbotg;
 
     struct omap_eac_s *eac;
     MemoryRegion bootrom;
@@ -749,7 +753,10 @@ void omap_badwidth_write32(void *opaque, hwaddr addr,
 /* IRQ68 is reserved */
 /* IRQ69 is reserved */
 /* IRQ70 is reserved */
-/* IRQ71 is reserved */
+/* IRQ71 is reserved on plain OMAP3530 -- but AM3517 (this board) adds the
+ * High-Speed USB OTG controller here (TRM SPRUGR0C's interrupt table,
+ * "M_IRQ_71 USBOTG_INT"); confirmed real, not reserved, on this SoC. */
+#define OMAP_INT_3XXX_USBOTG_IRQ    71 /* AM3517 High-Speed USB OTG (Mentor MUSB-HDRC) */
 #define OMAP_INT_3XXX_UART1_IRQ     72 /* UART module 1 */
 #define OMAP_INT_3XXX_UART2_IRQ     73 /* UART module 2 */
 #define OMAP_INT_3XXX_UART3_IRQ     74 /* UART module 3 (also infrared)*/

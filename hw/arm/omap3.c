@@ -4566,6 +4566,24 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     }
 
     /*
+     * AM3517 High-Speed USB OTG controller (Mentor Graphics MUSB-HDRC)
+     * -- see hw/misc/omap3_usbotg.c's file comment for the full
+     * derivation. Base address/IRQ confirmed from this unit's own
+     * `sys_manager.conf`: `io-usb -c -dam3517-mg
+     * ioport=0x5c040400,irq=71` (the driver maps `ioport - 0x400` for
+     * its combined CSR+FIFO+CPPI window, matching the TRM's own
+     * "USBOTGSS" 32KB region at 0x5C04_0000). IRQ 71 was previously
+     * marked reserved in this port's IRQ table (true for plain
+     * OMAP3530, not for AM3517 -- now corrected, see
+     * include/hw/arm/omap.h).
+     */
+    s->usbotg = qdev_new(TYPE_OMAP3_USBOTG);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->usbotg), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(s->usbotg), 0,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_USBOTG_IRQ));
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->usbotg), 0, 0x5c040000);
+
+    /*
      * OMAP2/3 6-bank GPIO ("omap2-gpio"), ported into hw/gpio/omap_gpio.c
      * (2026-12-03) from the qemu-linaro 2014.01 source this whole board
      * is derived from -- previously just s->gpio = NULL (see LOG.md,
