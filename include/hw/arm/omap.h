@@ -117,6 +117,9 @@ DECLARE_INSTANCE_CHECKER(Omap2GpioState, OMAP2_GPIO,
 /* hw/display/omap_dss.c */
 #define TYPE_OMAP_DSS "omap-dss"
 
+/* hw/misc/omap3_sgx.c */
+#define TYPE_OMAP3_SGX "omap3-sgx"
+
 /* mpu_model must be set before realize; it picks the module count (4 for
  * omap2420, 5 for omap2430, 6 for omap3430 and later) and bank revision. */
 void omap2_gpio_set_mpu_model(Omap2GpioState *gpio, int mpu_model);
@@ -506,6 +509,7 @@ struct omap_mpu_state_s {
     DeviceState *mcspi[4];
 
     DeviceState *dss;
+    DeviceState *sgx;
 
     struct omap_eac_s *eac;
     MemoryRegion bootrom;

@@ -4500,6 +4500,22 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
     sysbus_mmio_map(SYS_BUS_DEVICE(s->dss), 0, 0x48050000);
 
     /*
+     * SGX (PowerVR 3D core): register-level stub only, not a GPU
+     * emulation -- see hw/misc/omap3_sgx.c's file comment for exactly
+     * what's modeled (enough for `pvrsrvd`'s hardware-detection and
+     * reset sequence to complete without the "Invalid read at addr
+     * 0x50000014" SIGBUS it hit when this region was entirely
+     * unmapped) and what's explicitly left as a logged LOG_UNIMP gap
+     * (the EDM microkernel boot handshake and everything past it --
+     * see investigations/qnx-panasonic-emulation/LOG.md, 2026-12-03).
+     */
+    s->sgx = qdev_new(TYPE_OMAP3_SGX);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->sgx), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(s->sgx), 0,
+                       qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_SGX_IRQ));
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->sgx), 0, 0x50000000);
+
+    /*
      * OMAP2/3 6-bank GPIO ("omap2-gpio"), ported into hw/gpio/omap_gpio.c
      * (2026-12-03) from the qemu-linaro 2014.01 source this whole board
      * is derived from -- previously just s->gpio = NULL (see LOG.md,
