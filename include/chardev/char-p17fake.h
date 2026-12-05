@@ -33,6 +33,14 @@ Chardev *p17fake_chr_new(const char *label);
 qemu_irq p17fake_chr_get_reset_irq(Chardev *chr);
 
 /*
+ * Returns a qemu_irq for the display link's own wake/sleep GPIO
+ * ("CAN wakeup" in SS_TSI's own naming) -- see p17fake_link_in()'s
+ * comment in char-p17fake.c for which GPIO that is and what level
+ * means what.
+ */
+qemu_irq p17fake_chr_get_link_irq(Chardev *chr);
+
+/*
  * Pushes the current touch state (from a board-level input device --
  * see ccr.c) into this chardev, to report in the next 0x10 reply. x/y
  * are 0-255, already scaled to whatever range p17fake_build_reply10()'s

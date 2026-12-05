@@ -97,6 +97,16 @@ typedef struct P17FakeChardev {
     bool touch_down;
     uint8_t touch_x;
     uint8_t touch_y;
+
+    /*
+     * The display link's own wake/sleep state, driven by
+     * p17fake_link_in() from GPIO6 bit 23 (ccr.c -- SS_TSI calls this
+     * line "CAN wakeup"; confirmed low=link awake, high=link off/
+     * asleep). While false, the real link's own transceiver would be
+     * powered down, so this model drops incoming UART bytes rather
+     * than buffering/answering them -- see p17fake_chr_write().
+     */
+    bool link_awake;
 } P17FakeChardev;
 
 DECLARE_INSTANCE_CHECKER(P17FakeChardev, P17FAKE_CHARDEV,
@@ -395,6 +405,16 @@ static int p17fake_chr_write(Chardev *chr, const uint8_t *buf, int len)
     P17FakeChardev *s = P17FAKE_CHARDEV(chr);
     int n = len;
 
+    if (!s->link_awake) {
+        /* See p17fake_link_in()'s comment -- the real transceiver
+         * wouldn't be receiving anything while off, so these bytes
+         * never arrive at all, not even buffered. */
+        qemu_log_mask(LOG_UNIMP,
+                      "p17fake: link is off (GPIO183 high) -- ignoring "
+                      "%d byte(s)\n", len);
+        return len;
+    }
+
     if (n > P17FAKE_RXBUF_MAX - s->rxlen) {
         n = P17FAKE_RXBUF_MAX - s->rxlen;
     }
@@ -417,6 +437,13 @@ static bool p17fake_chr_open(Chardev *chr, ChardevBackend *backend,
     P17FakeChardev *s = P17FAKE_CHARDEV(chr);
 
     s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, p17fake_tx_drain, chr);
+    /*
+     * Matches GPIO6 bit 23's real OMAP3 GPIO reset default (DATAOUT
+     * resets to 0/low) before SS_TSI's init code ever drives it --
+     * i.e. "awake" until proven otherwise, not a guess at the real
+     * device's own power-on state.
+     */
+    s->link_awake = true;
 
     /* No real connection to wait for -- this endpoint is always "up". */
     qemu_chr_be_event(chr, CHR_EVENT_OPENED);
@@ -470,20 +497,21 @@ Chardev *p17fake_chr_new(const char *label)
  * bit 27, driven through the OE (0x34) and DATAOUT (0x3c) registers
  * via a bic/orr read-modify-write (confirmed from raw disassembly, not
  * just the decompile, since the two helper functions' set-vs-clear
- * roles were initially easy to get backwards). One of the two calling
- * paths wasn't fully traced (reached via neither a direct call nor a
- * raw pointer table this session could find -- see
- * investigations/qnx-panasonic-emulation/LOG.md's "SS_TSI's P17 reset
- * GPIO identified" entry for what was and wasn't resolved), including
- * which physical level (high or low) is the actually-asserted state.
- * That ambiguity doesn't matter here: this handler reacts to *either*
- * edge, which is safe (a real reset pulse produces both anyway, and
- * resetting already-clear state is a harmless no-op) without needing
- * the polarity pinned down first.
+ * roles were initially easy to get backwards).
  *
- * A second, unrelated GPIO2 bit (23, not 27) is toggled by a different
- * function via the same register pair -- not this reset line, purpose
- * not identified, not modeled here.
+ * Polarity and sequence confirmed by the user's own independent
+ * analysis (2026-12-05): the GPIO pin is driven high first (reset
+ * asserted -- despite the "Reset low" log message; the log text
+ * describes the external reset line's level after inversion, not the
+ * GPIO pin itself), held for a timed interval, then driven low (reset
+ * released). This handler still reacts to *either* edge rather than
+ * just the asserting one -- a real reset pulse produces both anyway,
+ * and resetting already-clear state on the release edge too is a
+ * harmless no-op, so there's no need to special-case just one edge.
+ *
+ * A second, unrelated GPIO bit (GPIO6 bit 23, flat line 183) is the
+ * display link's own wake/sleep control -- see p17fake_link_in()
+ * below, not this reset line.
  */
 static void p17fake_reset_in(void *opaque, int line, int level)
 {
@@ -507,6 +535,37 @@ static void p17fake_reset_in(void *opaque, int line, int level)
 qemu_irq p17fake_chr_get_reset_irq(Chardev *chr)
 {
     return qemu_allocate_irq(p17fake_reset_in, chr, 0);
+}
+
+/*
+ * SS_TSI's own name for this line is "CAN wakeup" -- GPIO6 bit 23
+ * (flat line 183), confirmed low = link awake, high = link off/asleep
+ * (user's own analysis, 2026-12-05: driven low on link start/restart
+ * after a 200ms wait, high when switching to a non-touch PWM-dimmed
+ * display type or on certain IPC messages). The real transceiver this
+ * almost certainly gates (the name suggests a CAN-type transceiver's
+ * standby pin, carrying the UART bytes -- see the file header comment)
+ * would stop actually receiving anything while off, not just stop
+ * answering -- so this model drops incoming bytes outright while
+ * !link_awake, in p17fake_chr_write(), rather than buffering them for
+ * later. Not involved in the separate GPIO2-bit-27 reset line above.
+ */
+static void p17fake_link_in(void *opaque, int line, int level)
+{
+    Chardev *chr = opaque;
+    P17FakeChardev *s = P17FAKE_CHARDEV(chr);
+    bool awake = !level;
+
+    if (awake != s->link_awake) {
+        qemu_log_mask(LOG_UNIMP, "p17fake: display link %s\n",
+                      awake ? "awake (GPIO183 low)" : "off (GPIO183 high)");
+    }
+    s->link_awake = awake;
+}
+
+qemu_irq p17fake_chr_get_link_irq(Chardev *chr)
+{
+    return qemu_allocate_irq(p17fake_link_in, chr, 0);
 }
 
 /*

@@ -214,6 +214,15 @@ static void ccr_init(MachineState *machine)
                            p17fake_chr_get_reset_irq(p17fake_chr));
 
     /*
+     * The display link's own wake/sleep control ("CAN wakeup" in
+     * SS_TSI's own naming) -- GPIO6 (module index 5) bit 23, flat line
+     * 5*32+23=183, confirmed by the user's own independent analysis
+     * (2026-12-05). See p17fake_link_in()'s comment in char-p17fake.c.
+     */
+    qdev_connect_gpio_out(s->cpu->gpio, 183,
+                           p17fake_chr_get_link_irq(p17fake_chr));
+
+    /*
      * Real touch input: clicking/dragging in the QEMU display window
      * now reaches SS_TSI's touch poll for real -- see ccr_touch_event()
      * above and p17fake_build_reply10()'s comment in char-p17fake.c for
