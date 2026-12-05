@@ -46,6 +46,7 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "system/system.h"
+#include "chardev/char-p17fake.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/omap.h"
 #include "hw/arm/machines-qom.h"
@@ -55,6 +56,8 @@
 #include "net/net.h"
 #include "system/blockdev.h"
 #include "system/address-spaces.h"
+#include "hw/core/sysbus.h"
+#include "ui/console.h"
 
 /*
  * RAM sizing: not yet confirmed from a real memory map/config file --
@@ -68,6 +71,100 @@ struct ccr_s {
     void *twl4030;
 };
 
+/*
+ * Feeds the QEMU display window's mouse/touch events into chardev-
+ * p17fake (SS_TSI's touch poll reply -- see char-p17fake.c's
+ * p17fake_build_reply10() comment for the confirmed wire semantics).
+ * This has to be a separate DeviceState, not part of char-p17fake.c
+ * itself: qemu_input_handler_register() requires a real DeviceState,
+ * and Chardev objects (TYPE_CHARDEV) aren't one -- same situation
+ * musicpal.c's own TYPE_MUSICPAL_KEY solves the same way (a tiny
+ * dedicated device whose only job is owning a QemuInputHandlerState).
+ */
+#define TYPE_CCR_TOUCH "ccr-touch"
+OBJECT_DECLARE_SIMPLE_TYPE(CCRTouchState, CCR_TOUCH)
+
+struct CCRTouchState {
+    SysBusDevice parent_obj;
+
+    Chardev *p17fake_chr;
+    QemuInputHandlerState *hs;
+    bool btn_down;
+    int axis[INPUT_AXIS__MAX];
+};
+
+static void ccr_touch_event(DeviceState *dev, QemuConsole *src,
+                             QemuInputEvent *evt)
+{
+    CCRTouchState *s = CCR_TOUCH(dev);
+
+    switch (evt->type) {
+    case INPUT_EVENT_KIND_BTN:
+        if (evt->btn.button == INPUT_BUTTON_LEFT) {
+            s->btn_down = evt->btn.down;
+        }
+        break;
+    case INPUT_EVENT_KIND_ABS:
+        s->axis[evt->abs.axis] = evt->abs.value;
+        break;
+    default:
+        break;
+    }
+}
+
+static void ccr_touch_sync(DeviceState *dev)
+{
+    CCRTouchState *s = CCR_TOUCH(dev);
+    uint8_t x, y;
+
+    x = (uint8_t)((int64_t)s->axis[INPUT_AXIS_X] * 255 / INPUT_EVENT_ABS_MAX);
+    y = (uint8_t)((int64_t)s->axis[INPUT_AXIS_Y] * 255 / INPUT_EVENT_ABS_MAX);
+    p17fake_chr_touch_event(s->p17fake_chr, s->btn_down, x, y);
+}
+
+static const QemuInputHandler ccr_touch_handler = {
+    .name = "P17 touch panel",
+    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+    .event = ccr_touch_event,
+    .sync = ccr_touch_sync,
+};
+
+static void ccr_touch_realize(DeviceState *dev, Error **errp)
+{
+    CCRTouchState *s = CCR_TOUCH(dev);
+
+    s->hs = qemu_input_handler_register(dev, &ccr_touch_handler);
+}
+
+static void ccr_touch_unrealize(DeviceState *dev)
+{
+    CCRTouchState *s = CCR_TOUCH(dev);
+
+    g_clear_pointer(&s->hs, qemu_input_handler_unregister);
+}
+
+static void ccr_touch_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ccr_touch_realize;
+    dc->unrealize = ccr_touch_unrealize;
+}
+
+static const TypeInfo ccr_touch_type_info = {
+    .name = TYPE_CCR_TOUCH,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(CCRTouchState),
+    .class_init = ccr_touch_class_init,
+};
+
+static void ccr_touch_register_types(void)
+{
+    type_register_static(&ccr_touch_type_info);
+}
+
+type_init(ccr_touch_register_types)
+
 static void ccr_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -80,9 +177,51 @@ static void ccr_init(MachineState *machine)
         exit(1);
     }
 
+    /*
+     * UART4 (= QNX's "/dev/ser3", confirmed via sys_manager.conf's
+     * devc-seromap base/IRQ entries against the real TRM) is SS_TSI's
+     * own retry/poll protocol wire -- originally assumed to be the V850
+     * "CNR" microcontroller, but the user's own independent analysis
+     * (2026-12-05) found it's almost certainly a display/touch
+     * controller instead (dimming out, touch count/X/Y back; GPIO reset
+     * on repeated failure). Independent of SS_SCM_IPC's separate
+     * DMA-based SRDY handshake. We don't model whatever's really there,
+     * so this always ran into serial_hd(3) (always `null` in practice)
+     * and timed out forever. p17fake_chr_new() stands in for it on just
+     * this wire: recognizes the known request opcodes (0x10/0x11/0x12),
+     * replies with a correctly-framed ACK, and logs (LOG_UNIMP) anything
+     * else -- see investigations/qnx-panasonic-emulation/LOG.md's
+     * "AM3517-side pivot," "Full SS_TSI<->V850 state machine decoded,"
+     * and "Correction: not the V850 at all" entries (2026-12-04/05) for
+     * the reverse-engineering, and chardev/char-p17fake.c for what it
+     * does and doesn't model.
+     */
+    Chardev *p17fake_chr = p17fake_chr_new("p17fake-uart4");
     s->cpu = omap3_mpu_init(sysmem, omap3430, CCR_SDRAM_SIZE,
-                            serial_hd(0), serial_hd(1),
-                            serial_hd(2), serial_hd(3));
+                            serial_hd(0), serial_hd(1), serial_hd(2),
+                            p17fake_chr);
+
+    /*
+     * SS_TSI resets the real P17 module via GPIO2 (module index 1)
+     * bit 27 after 30 failed/missing replies -- see
+     * chardev/char-p17fake.c's p17fake_reset_in() comment for how
+     * this was found. hw/gpio/omap_gpio.c exposes all 6 modules'
+     * outputs as one flat qdev_init_gpio_out() array, 32 lines per
+     * module in module order, so GPIO2 bit 27 is flat line
+     * 1*32+27=59.
+     */
+    qdev_connect_gpio_out(s->cpu->gpio, 59,
+                           p17fake_chr_get_reset_irq(p17fake_chr));
+
+    /*
+     * Real touch input: clicking/dragging in the QEMU display window
+     * now reaches SS_TSI's touch poll for real -- see ccr_touch_event()
+     * above and p17fake_build_reply10()'s comment in char-p17fake.c for
+     * the confirmed wire semantics this is driving.
+     */
+    DeviceState *ccr_touch = qdev_new(TYPE_CCR_TOUCH);
+    CCR_TOUCH(ccr_touch)->p17fake_chr = p17fake_chr;
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(ccr_touch), &error_fatal);
 
     omap3_mmc_attach(s->cpu->omap3_mmc[0], blk_by_legacy_dinfo(dsd), 0, 0);
 

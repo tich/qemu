@@ -773,7 +773,17 @@ void omap_badwidth_write32(void *opaque, hwaddr addr,
 #define OMAP_INT_3XXX_MCBSP5_IRQ_TX 81 /* MCBSP module 5 transmit */
 #define OMAP_INT_3XXX_MCBSP5_IRQ_RX 82 /* MCBSP module 5 receive */
 #define OMAP_INT_3XXX_MMC1_IRQ      83 /* MMC/SD module 1 */
+/* "MS" (Memory Stick) is this vector's plain-OMAP3530 meaning; AM3517
+ * (this board) repurposes it for UART4 -- the AM35XX-only 4th UART at
+ * L4ID_UART4_AM35XX/0x4809e000 (a different peripheral instance from
+ * OMAP_INT_3XXX_UART4_IRQ=80 above, which is the OMAP3630-native UART4
+ * this board doesn't have). Confirmed via this unit's own
+ * sys_manager.conf (devc-seromap's `0x4809E000^2,84` module-5/ser3
+ * entry -- the trailing 84 is the IRQ number in QNX's own config
+ * syntax) -- same per-variant vector-reuse situation as IRQ71/IRQ88.
+ * Kept the old name as an alias since nothing in this port uses it. */
 #define OMAP_INT_3XXX_MS_IRQ		84
+#define OMAP_INT_3XXX_UART4_AM35XX_IRQ  84 /* AM3517 AM35XX-variant UART4 */
 /* IRQ85 is reserved */
 #define OMAP_INT_3XXX_MMC2_IRQ		86 /* MMC/SD module 2 */
 #define OMAP_INT_3XXX_MPU_ICR_IRQ   87 /* MPU ICR */

@@ -4471,10 +4471,24 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
          * guess wrong (it was pattern-matching the virtual address
          * against a GPMC base-address encoding, not an actual
          * translation) before this fix replaced it.
+         *
+         * The IRQ line was left NULL here from that same earlier pass
+         * -- a real bug, not a deliberate omission: qemu_set_irq()
+         * silently no-ops on a NULL irq, so this UART's interrupt was
+         * never reaching the INTC at all. Any data delivered into its
+         * receive FIFO (e.g. by a chardev backend replying to a guest
+         * request) would sit there forever with no interrupt to tell
+         * the guest it arrived -- found while investigating exactly
+         * that symptom on chardev-p17fake (see
+         * investigations/qnx-panasonic-emulation/LOG.md, 2026-12-05).
+         * Fixed: OMAP_INT_3XXX_UART4_AM35XX_IRQ (see its own comment
+         * in include/hw/arm/omap.h for the sys_manager.conf-confirmed
+         * vector number).
          */
         s->uart[3] = omap_uart_init(
             omap_l4_region_base(omap3_l4ta_init(s->l4, L4A_UART4_AM35XX), 0),
-            NULL, omap_findclk(s, "omap3_uart1_fclk"), NULL, NULL, NULL,
+            qdev_get_gpio_in(s->ih[0], OMAP_INT_3XXX_UART4_AM35XX_IRQ),
+            omap_findclk(s, "omap3_uart1_fclk"), NULL, NULL, NULL,
             "uart4-am35xx", chr_uart4);
     }
 
