@@ -149,6 +149,13 @@ typedef struct Omap3SDMAChannel {
                               * comment: guards against the synchronous
                               * re-entrant DRQ pulse a packet's last
                               * element can itself trigger. */
+    bool pending_retrigger;  /* an element-sync DRQ pulse arrived
+                              * nested, while servicing was already
+                              * true, and was swallowed rather than
+                              * dropped -- consumed as soon as the
+                              * current element finishes. See the
+                              * elem_sync handling in
+                              * omap3_sdma_run_frame(). */
 } Omap3SDMAChannel;
 
 typedef struct Omap3SDMAState {
@@ -366,11 +373,29 @@ static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
     uint32_t total_elements = c->cen ? c->cen : 1;
     bool packet_mode = (c->ccr & CCR_FS) && (c->ccr & CCR_BS);
     uint32_t packet_size = total_elements;
+    /*
+     * CCR.FS=0 is "element synchronization": real peripherals in this
+     * mode (e.g. McSPI, whose DRQ reflects its 1-word-deep TX/RX FIFO)
+     * pulse their DRQ once per *element*, not once per frame. Running
+     * the whole CEN-sized frame synchronously on the first pulse (as
+     * the FS=1/no-packet branch below correctly does for block-sync
+     * peripherals like MMC) starves any sibling channel -- e.g. the
+     * paired RX-direction channel draining the same SPI word -- which
+     * only gets to run nested inside *this* call and can't interleave
+     * one real element at a time the way actual SPI clocking would.
+     * Confirmed 2026-12-06 against the AM35x TRM (SPRUGR0C) DMA4
+     * chapter's FS bit description -- see
+     * investigations/qnx-panasonic-emulation/LOG.md.
+     */
+    bool elem_sync = omap3_sdma_channel_sync(c) != 0 &&
+                      !(c->ccr & CCR_FS);
 
     if (c->servicing) {
+        c->pending_retrigger = true;
         return;
     }
     c->servicing = true;
+    c->pending_retrigger = false;
 
     if (packet_mode) {
         packet_size = (c->ccr & CCR_SEL_SRC_DST_SYNC)
@@ -381,10 +406,16 @@ static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
     }
 
     do {
-        uint32_t elements = packet_mode
-            ? MIN(packet_size, total_elements - c->elements_done)
-            : total_elements;
+        uint32_t elements;
         uint32_t i;
+
+        if (packet_mode) {
+            elements = MIN(packet_size, total_elements - c->elements_done);
+        } else if (elem_sync) {
+            elements = MIN(1, total_elements - c->elements_done);
+        } else {
+            elements = total_elements;
+        }
 
         for (i = 0; i < elements; i++) {
             uint8_t buf[4] = {0};
@@ -404,6 +435,44 @@ static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
                 continue;
             }
             c->elements_done = 0;
+        } else if (elem_sync) {
+            c->elements_done += elements;
+            if (c->elements_done < total_elements) {
+                /*
+                 * Wait for the next real DRQ pulse rather than looping
+                 * internally -- see the elem_sync comment above. This
+                 * lets a sibling channel (raised synchronously via
+                 * this element's own dmarequest_update(), e.g. the
+                 * paired RX-direction channel) interleave one element
+                 * at a time instead of racing through its own entire
+                 * frame while this channel is still stuck on its
+                 * first element.
+                 *
+                 * The *next* pulse for this same channel is also
+                 * typically raised synchronously, nested inside the
+                 * element processing above (the real peripheral's
+                 * dmarequest_update() fires again the instant its
+                 * status register shows ready for more). That nested
+                 * call arrives while c->servicing is still true here
+                 * and gets deferred (pending_retrigger) rather than
+                 * dropped -- consume it now so the channel actually
+                 * advances, instead of stalling until some unrelated
+                 * later event happens to toggle the DRQ line again.
+                 */
+                if (c->pending_retrigger) {
+                    c->pending_retrigger = false;
+                    continue;
+                }
+                c->servicing = false;
+                return;
+            }
+            c->elements_done = 0;
+            /* Full frame complete -- apply the same frame-index step
+             * as the plain (non-sync) case below. */
+            c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, 0, 0,
+                                              true, (int16_t)c->csfi);
+            c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, 0, 0,
+                                              true, (int16_t)c->cdfi);
         } else {
             /* CSFI/CDFI mean "frame index step" only outside packet
              * mode; in packet mode they're the packet size above. */

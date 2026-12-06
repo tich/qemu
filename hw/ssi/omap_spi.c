@@ -79,7 +79,7 @@ static inline void omap_mcspi_dmarequest_update(struct omap_mcspi_ch_s *ch)
     qemu_set_irq(ch->rxdrq, rx);
 }
 
-static void omap_mcspi_transfer_run(OmapMcspiState *s, int chnum)
+static void omap_mcspi_transfer_run(OmapMcspiState *s, int chnum, bool new_tx)
 {
     struct omap_mcspi_ch_s *ch = s->ch + chnum;
 
@@ -94,8 +94,42 @@ static void omap_mcspi_transfer_run(OmapMcspiState *s, int chnum)
         goto intr_update;
 
     if (!(s->control & 1) ||				/* SINGLE */
-                    (ch->config & (1 << 20))) {		/* FORCE */
-        if (ch->txrx)
+                    (ch->config & (1 << 20)) ||		/* FORCE */
+                    ch->txrx) {
+        /*
+         * The real spi-omap3530.so driver (confirmed by direct
+         * instrumentation, 2026-12-06 -- see
+         * investigations/qnx-panasonic-emulation/LOG.md) runs its
+         * polled byte-at-a-time transfers with SINGLE=1 and FORCE
+         * permanently 0 -- a combination the TRM (SPRUGR0C
+         * §16.5.2.5/16.5.2.5.2) doesn't document as a "no transfer"
+         * case; it only describes SINGLE=0 (automatic CS) and
+         * SINGLE=1+FORCE=1 ("Force spim_csx Mode") as the two normal
+         * master-mode behaviors. The original SINGLE/FORCE gate here
+         * (inherited from upstream QEMU) silently dropped every one
+         * of that driver's real transfers rather than erroring, since
+         * no device had ever attached a txrx peer before
+         * hw/misc/v850fake.c -- `ch->txrx` was always NULL and the
+         * gate's effect on this branch was moot. Unconditionally
+         * entering here when a peer is attached only changes behavior
+         * for that new path; it changes nothing for any existing
+         * (peerless) channel.
+         *
+         * `new_tx` additionally requires that *this specific call*
+         * was triggered by a fresh MCSPI_TX write, not merely a
+         * CHCTRL enable-edge (the driver enables the channel once,
+         * with no TX data yet written, before its real per-byte TX
+         * loop starts -- without this check that bare enable-edge
+         * fires the peer once with a stale/zero tx value, consuming
+         * one phantom byte and permanently misaligning every real
+         * frame by one position) or a bare MCSPI_RX read (the
+         * driver's real RX read-back loop reads that register
+         * back-to-back with no new TX in between; without this check
+         * each of those reads would *also* re-fire the peer with
+         * whatever stale tx byte was last written, well past the
+         * real 140-byte frame boundary).
+         */
+        if (ch->txrx && new_tx)
             ch->rx = ch->txrx(ch->opaque, ch->tx,	/* WL */
                             1 + (0x1f & (ch->config >> 7)));
     }
@@ -225,7 +259,7 @@ static uint64_t omap_mcspi_read_aligned(OmapMcspiState *s, hwaddr addr)
     case 0x3c:	/* MCSPI_RX */
         s->ch[ch].status &= ~(1 << 0);			/* RXS */
         ret = s->ch[ch].rx;
-        omap_mcspi_transfer_run(s, ch);
+        omap_mcspi_transfer_run(s, ch, false);
         return ret;
     }
 
@@ -355,7 +389,7 @@ static void omap_mcspi_write(void *opaque, hwaddr addr,
     case 0x34:	/* MCSPI_CHCTRL */
         if (value & ~s->ch[ch].control & 1) {		/* EN */
             s->ch[ch].control |= 1;
-            omap_mcspi_transfer_run(s, ch);
+            omap_mcspi_transfer_run(s, ch, false);
         } else
             s->ch[ch].control = value & 1;
         break;
@@ -369,7 +403,7 @@ static void omap_mcspi_write(void *opaque, hwaddr addr,
     case 0x38:	/* MCSPI_TX */
         s->ch[ch].tx = value;
         s->ch[ch].status &= ~(1 << 1);			/* TXS */
-        omap_mcspi_transfer_run(s, ch);
+        omap_mcspi_transfer_run(s, ch, true);
         break;
 
     default:
@@ -430,6 +464,17 @@ void omap_mcspi_fifo_write(DeviceState *dev, hwaddr addr, uint32_t value)
     OmapMcspiState *s = OMAP_MCSPI(dev);
 
     omap_mcspi_write(s, addr & 0xfff, value, 4);
+}
+
+void omap_mcspi_attach(DeviceState *dev, int chnum,
+                        uint32_t (*txrx)(void *opaque, uint32_t val, int bits),
+                        void *opaque)
+{
+    OmapMcspiState *s = OMAP_MCSPI(dev);
+
+    assert(chnum >= 0 && chnum < 4);
+    s->ch[chnum].txrx = txrx;
+    s->ch[chnum].opaque = opaque;
 }
 
 static void omap_mcspi_class_init(ObjectClass *klass, const void *data)

@@ -240,6 +240,22 @@ void omap3_mmc_fifo_write(DeviceState *dev, uint32_t value);
 uint32_t omap_mcspi_fifo_read(DeviceState *dev, hwaddr addr);
 void omap_mcspi_fifo_write(DeviceState *dev, hwaddr addr, uint32_t value);
 
+/*
+ * hw/ssi/omap_spi.c: attach a peer device to one of this McSPI
+ * instance's 4 (hardware-permitting) channels, so that channel's
+ * transfers actually go somewhere instead of being silent no-ops
+ * (omap_mcspi_transfer_run()'s `if (ch->txrx)` guard). `txrx` is
+ * called once per word clocked out, exactly like the `(*txrx)`
+ * member it sets -- see that struct's comment for the exact
+ * semantics. Board code calls this after the TYPE_OMAP_MCSPI device
+ * is realized (it only stores the pointers, no QOM machinery
+ * involved), same timing as any other post-realize board-level
+ * wiring.
+ */
+void omap_mcspi_attach(DeviceState *dev, int chnum,
+                        uint32_t (*txrx)(void *opaque, uint32_t val, int bits),
+                        void *opaque);
+
 struct dma_irq_map {
     int ih;
     int intr;
