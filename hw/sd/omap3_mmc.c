@@ -821,6 +821,38 @@ static void omap3_mmc_write(void *opaque, hwaddr addr,
                     omap3_mmc_fifolevel_update(s);
                     omap3_mmc_interrupts_update(s);
                 } else {
+                    if (timer_pending(s->cmd_timer)) {
+                        /*
+                         * A new command write arrived while the
+                         * *previous* command's dispatch was still
+                         * sitting in this same deferred-dispatch slot
+                         * (artificially delayed by MMC_CC_DELAY_NS --
+                         * see cmd_timer comment on the struct). In
+                         * practice this is the auto-generated stop
+                         * (ACEN, or a driver-issued mid-transfer stop
+                         * -- see the branch above) that apply_tc()
+                         * schedules through this same s->cmd/cmd_timer
+                         * slot: the driver never explicitly issues
+                         * that stop and isn't waiting to see it acked,
+                         * so it moves on as soon as it sees DMA's own
+                         * (separate, much faster) completion IRQ,
+                         * which can land inside this artificial delay
+                         * window. Simply overwriting s->cmd here would
+                         * silently discard that still-pending dispatch
+                         * -- flush it synchronously first, so the SD
+                         * card model actually sees it before the new
+                         * command arrives. Confirmed 2026-12-06: a
+                         * dropped auto-CMD12 left the card stuck in
+                         * receivingdata, rejecting every subsequent
+                         * WRITE_MULTIPLE_BLOCK as "wrong state" -- see
+                         * investigations/qnx-panasonic-emulation/LOG.md.
+                         */
+                        timer_del(s->cmd_timer);
+                        omap3_mmc_command(s);
+                        omap3_mmc_transfer(s);
+                        omap3_mmc_fifolevel_update(s);
+                        omap3_mmc_interrupts_update(s);
+                    }
                     s->cmd = value & 0x3ffb0037;
                     /*
                      * See cmd_timer comment on the struct: only defer
