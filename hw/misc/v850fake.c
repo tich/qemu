@@ -106,16 +106,106 @@
  * question and isn't modeled; it doesn't affect boot. Both mappings
  * are the user's own best guess, not confirmed.
  *
- * What's still genuinely unknown and NOT modeled below: the message
- * layer riding on top of this (wire type 1's chunked data transfers,
- * type 2's 0x01/0x02/0x0f/0x81/0x83 control commands) -- both are
- * logged via LOG_UNIMP with what little is known about their framing,
- * never guessed at further. Every frame this device sends is type 0
- * (idle/ack-only); it never originates data of its own.
+ * Wire type 2 ("control") carries its own bulk-transfer sub-protocol,
+ * moving arbitrary blobs in 120-byte chunks over multiple 140-byte
+ * exchanges -- from the user's own static analysis of the real V850
+ * firmware's receive dispatcher (2026-12-06), *not* observed on a
+ * real peer or real traffic. All offsets below are within the
+ * 128-byte payload (frame[12..]); fields are little-endian unless
+ * noted. Payload byte 0 is the sub-command:
+ *
+ *   01 request        [1] transfer id; [2-3] chunk count; [4-7] a
+ *                      4-byte handle (opaque to us); [8-11] total
+ *                      length, *big-endian*
+ *   81 request reply  [1] status (0 = accept); [2] transfer id
+ *                      echoed; [3] = 0
+ *   02 data chunk      [1] last-chunk flag (0xff on the final chunk);
+ *                      [2-3] total chunk count (redundant with 01's);
+ *                      [4-5] chunk number, from 1; [6-7] data length
+ *                      (<=120); [8-127] data
+ *   83 chunk ack/nak   [1] status; [2-3] chunk number
+ *   0f abort/end       [1] transfer id
+ *
+ * The transfer id is the previous id plus one, starting at 0. Either
+ * side can originate a transfer with 01; this device only ever plays
+ * the *receiving* half (a peer-initiated send into us) -- there's no
+ * real "app" above us that could supply a source address/length to
+ * originate a send of its own, matching this file's existing
+ * behavior of never originating non-idle frames except now for these
+ * replies. Receiving: 01 is accepted unconditionally (81, status 0);
+ * each 02 is accepted silently (no ack) if its chunk number is
+ * exactly the last-accepted one plus one, or NAK'd (83, status 0xff,
+ * expected chunk number) otherwise; the final chunk (last-chunk flag
+ * set) completes the transfer (83, status 1). A payload is never
+ * actually stored anywhere -- nothing here would consume it -- only
+ * the chunk-sequencing bookkeeping needed to answer correctly. 0f
+ * with a matching transfer id acks with 83 status 3; a mismatched one
+ * is ignored, per the analysis. Replies this device never originates
+ * a bulk send to need (81/83 arriving unprompted) are logged and
+ * otherwise ignored, since we never send our own 01.
+ *
+ * Wire type 1 ("data") is a *different*, simpler framing than type
+ * 2's bulk sub-protocol above -- a single-frame routed message, not a
+ * multi-chunk transfer. From the user's own decompile of the real
+ * V850's receive dispatcher plus its routing table dumped from the
+ * firmware image (2026-12-06), again *not* checked against a real
+ * peer. Payload (offsets within frame[12..]):
+ *
+ *   [0] src key   [1] dst key   [2] message id   [3] data length
+ *   [4..] data
+ *
+ * The V850 looks the *dst* key up in a fixed table to get a module id
+ * and a "kind":
+ *   kind 0 (ignore)        message dropped, nothing happens.
+ *   kind 1 (typed)         src key must *also* be in the table (any
+ *                          entry, regardless of its own kind); the
+ *                          message id is then looked up in that
+ *                          destination module's own id table to get
+ *                          an internal message code, and the first
+ *                          P[3] data bytes would be posted with that
+ *                          code. An unmapped src key or message id
+ *                          silently drops the message (no reply --
+ *                          see below).
+ *   kind 2 (pass-through)  the *whole* frame payload would be posted
+ *                          unchanged as internal message 0x2410, with
+ *                          length taken from the *frame header*
+ *                          (bytes 4-5), not from P[3] -- the source
+ *                          key isn't checked at all for this kind.
+ * This device only logs what *would* happen (dst key/module/kind,
+ * and for kind 1 the resolved internal message code) -- it never
+ * actually posts anything anywhere, since the modules themselves
+ * (what consumes message 0x2410 or an 0x07xx/0x08xx/0x24xx code) are
+ * completely unmodeled and their behavior is unknown. This matches
+ * the real V850 exactly in one respect that matters here: *no
+ * link-level reply is ever sent for a type-1 message* -- whatever
+ * response exists lives entirely inside the destination module, not
+ * at the link layer, so this device, like the real one, never answers
+ * one on the wire.
+ *
+ * Still genuinely unknown and NOT modeled: everything inside the
+ * destination modules (what 0x2410/0x07xx/0x08xx/0x24xx actually
+ * cause module 0x02/0x05/.../0x25/etc. to do), status codes other
+ * than type 2's 0/1/3/0xff, what data type 2 transfers actually
+ * carry, and timeout lengths (the real firmware's three timeout
+ * handlers aren't modeled for either wire type -- a stalled exchange
+ * here just sits forever rather than timing out).
+ *
+ * Modeled modules (where this device actually *replies* to a type-1
+ * message, rather than only logging what the real V850 would do) are
+ * one self-contained file each, registered in v850fake_modules[]
+ * below and described by a V850FakeModule (v850fake_priv.h):
+ *   - v850fake_mod_cal.c  module 0x11 / key 0xa0 -- CAL file download
+ *                         (SS_V850_Proxy)
+ *   - v850fake_mod_pm.c   module 0x25 / key 0x05 -- PowerManager wakeup
+ *                         handshake (SS_PowerManager)
+ * Adding a module = one new file + one line in meson.build + one entry
+ * in v850fake_modules[]; nothing in the link layer or the dispatcher
+ * changes.
  */
 
 #include "qemu/osdep.h"
 #include "hw/misc/v850fake.h"
+#include "v850fake_priv.h"
 #include "hw/core/qdev.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
@@ -127,6 +217,15 @@
 OBJECT_DECLARE_SIMPLE_TYPE(V850FakeState, V850FAKE)
 
 #define V850FAKE_FRAME_LEN 140
+
+#define V850FAKE_TXQ_LEN 8 /* queued outgoing messages */
+
+/* One queued outgoing frame: wire type (1 or 2) plus its payload. */
+struct V850FakeTxEntry {
+    uint8_t type;
+    uint8_t len;          /* payload length, 1..128 */
+    uint8_t payload[128];
+};
 
 /*
  * How often to re-toggle SRDY *and* SREQ while nothing has serviced
@@ -181,30 +280,34 @@ struct V850FakeState {
 
     int link_state;
     uint16_t last_rx_seq;  /* last sequence number we've accepted (0 = none yet) */
-    uint16_t tx_seq;       /* sequence number to use in our *next* outgoing frame */
+    uint16_t tx_seq;       /* seq of the last frame we actually built (idle
+                            * frames repeat it; building a real message
+                            * advances it first -- see
+                            * v850fake_arm_next_frame()) */
+
+    /*
+     * Wire type 2 bulk-transfer receive state -- see this file's
+     * header comment. We only ever play the receiving half; the
+     * transferred bytes themselves are never stored, just the
+     * chunk-sequencing bookkeeping needed to answer correctly.
+     */
+    bool bulk_rx_active;
+    uint8_t bulk_rx_transfer_id;
+    uint16_t bulk_rx_chunk_count;
+    uint16_t bulk_rx_last_chunk; /* 0 = none accepted yet */
+
+    /*
+     * Outgoing message FIFO. Anything that wants to send a real
+     * message (a type-2 bulk-transfer reply from the link layer, or a
+     * type-1 message from a module via v850fake_send()) pushes an
+     * entry here; v850fake_arm_next_frame() pops exactly one per
+     * exchange, each with a freshly advanced seq. Idle frames go out
+     * whenever the FIFO is empty.
+     */
+    struct V850FakeTxEntry txq[V850FAKE_TXQ_LEN];
+    unsigned txq_head;
+    unsigned txq_count;
 };
-
-static uint16_t rd_be16(const uint8_t *p)
-{
-    return (p[0] << 8) | p[1];
-}
-
-static void wr_be16(uint8_t *p, uint16_t v)
-{
-    p[0] = v >> 8;
-    p[1] = v & 0xff;
-}
-
-static uint16_t rd_le16(const uint8_t *p)
-{
-    return p[0] | (p[1] << 8);
-}
-
-static void wr_le16(uint8_t *p, uint16_t v)
-{
-    p[0] = v & 0xff;
-    p[1] = v >> 8;
-}
 
 /* Renders exactly V850FAKE_FRAME_LEN (140) bytes as a single hex-pair
  * string, space-separated, in a static buffer -- diagnostic use only. */
@@ -289,22 +392,49 @@ static void v850fake_finish_frame(uint8_t *frame)
  * called after *every* completed exchange regardless of whether
  * anything changed (confirmed by the review: the real V850's
  * FUN_00072870 unconditionally falls through to a re-arm when it
- * isn't building a fresh message). We never have real data to send
- * (no message layer modeled), so every frame is type 0, empty, and
- * tx_seq never advances here -- it only would when a real message is
- * built, which never happens yet.
+ * isn't building a fresh message). Most of the time we have no real
+ * data to send, so the frame is type 0, empty, and *repeats* the seq
+ * of whatever frame was last actually built (tx_seq now means "seq of
+ * the last built frame", not "next seq to use") -- unless
+ * v850fake_process_frame() queued a type-2 or wire-1 reply (see this
+ * file's header comment), in which case *that* goes out instead, with
+ * a freshly advanced seq, since it's a real message.
+ *
+ * Getting this backwards caused real, observed failures (found by the
+ * user's own review of a live log, 2026-12-06): advancing tx_seq
+ * *after* using it for the current frame meant the first real message
+ * reused seq 1 (the handshake's own seq, never meant to be reused),
+ * and idle frames written with the not-yet-consumed "next" seq let a
+ * following real message collide with it -- the peer saw both as the
+ * same seq and dropped the real message as a duplicate. Advancing
+ * *before* building (for real messages only) and leaving idle frames
+ * to simply repeat the current value fixes both at once.
  */
 static void v850fake_arm_next_frame(V850FakeState *s)
 {
-    uint16_t seq = s->tx_seq;
     uint16_t ack = s->last_rx_seq;
+    uint16_t seq;
 
     memset(s->txbuf, 0, sizeof(s->txbuf));
+    if (s->txq_count) {
+        const struct V850FakeTxEntry *e = &s->txq[s->txq_head];
+
+        seq = (s->tx_seq == 0x7ffe) ? 2 : (uint16_t)(s->tx_seq + 1);
+        s->tx_seq = seq;
+        wr_le16(s->txbuf + 4, e->len);
+        s->txbuf[8] = e->type; /* 1: routed message, 2: bulk-transfer cmd */
+        s->txbuf[9] = 0;
+        memcpy(s->txbuf + 12, e->payload, e->len);
+        s->txq_head = (s->txq_head + 1) % V850FAKE_TXQ_LEN;
+        s->txq_count--;
+    } else {
+        seq = s->tx_seq; /* idle/ack-only: repeat, don't consume a new one */
+        wr_le16(s->txbuf + 4, 0);    /* len -- type 0 carries no payload */
+        s->txbuf[8] = 0;             /* type 0: idle/ack-only */
+        s->txbuf[9] = 0;
+    }
     wr_le16(s->txbuf + 0, seq);
     wr_le16(s->txbuf + 2, ack);
-    wr_le16(s->txbuf + 4, 0);    /* len -- type 0 carries no payload */
-    s->txbuf[8] = 0;             /* type 0: idle/ack-only */
-    s->txbuf[9] = 0;
     v850fake_finish_frame(s->txbuf);
 
     /* P9.14 "toggles when a frame is armed" -- see file header comment. */
@@ -344,6 +474,524 @@ static void v850fake_srdy_retry_tick(void *opaque)
     qemu_set_irq(s->sreq, s->sreq_level);
     timer_mod(s->srdy_retry_timer,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + V850FAKE_SRDY_RETRY_NS);
+}
+
+enum {
+    V850FAKE_ROUTE_IGNORE = 0,
+    V850FAKE_ROUTE_TYPED = 1,
+    V850FAKE_ROUTE_PASSTHROUGH = 2,
+};
+
+/*
+ * Real QNX client addresses on SS_SCM_IPC's own local IPC fabric,
+ * recovered from the real SS_SCM_IPC binary's static data (2026-12-06
+ * dig: QNX/GM_Volt_22222221/fs0_extracted/elf_0x20777000's mod_table
+ * at 0x117568 and IPCTask_LADR_MID_Map_Tbl at 0x1175e4 -- 20 real
+ * client queues, named "<this>_MID" in startup_ccr.sh, e.g.
+ * `waitfor /dev/mqueue/IPC_MID`). Each byte here is one client's
+ * one-byte local address; a few clients have more than one.
+ * V850FAKE_QNX_V850_PROXY (0xab) is *directly confirmed*, not just
+ * matched by inference: it's the literal src key on every real
+ * "ab a0 62 01 00"-style frame this device has ever seen, and
+ * SS_V850_Proxy starts in startup_ccr.sh right after SS_SCM_IPC's
+ * queue comes up -- exactly the module this device's peer would be.
+ * The rest were matched by cross-referencing against the *dst* keys
+ * below that the real V850 firmware's own routing table marks kind 0
+ * ("ignore"): 10 of its 11 ignore-list keys hit a real client address
+ * here (only 0x42 is still unmatched) -- far more than coincidence
+ * over a 1-in-256 byte space, so the V850's table evidently enumerates
+ * every QNX client's address even for the ones it never acts on.
+ * None of the *active* (TYPED/PASSTHROUGH) dst keys below matched any
+ * entry here -- those apparently aren't ordinary "_MID" clients at
+ * all, which is exactly why they're still raw hex, not a name, in the
+ * route table below. See v850fake_qnx_client_name() for lookup by any
+ * byte (used for logging, not just these table entries).
+ */
+enum {
+    V850FAKE_QNX_POWER_MANAGER = 0x03,
+    V850FAKE_QNX_SYSMGR        = 0x08,
+    V850FAKE_QNX_USBUPDT       = 0x0c,
+    V850FAKE_QNX_TSI           = 0x33,
+    V850FAKE_QNX_BROWSER_QUE_A = 0x34,
+    V850FAKE_QNX_BROWSER_QUE_B = 0x35,
+    V850FAKE_QNX_AQA           = 0x40,
+    V850FAKE_QNX_HMI_A         = 0x52,
+    V850FAKE_QNX_CAMERA        = 0x53,
+    V850FAKE_QNX_NAVI_QUEUE    = 0x58,
+    V850FAKE_QNX_NAVI_SPEED    = 0x5a,
+    V850FAKE_QNX_MMP_DIAG_A    = 0x5b,
+    V850FAKE_QNX_BT            = 0x6e,
+    V850FAKE_QNX_HMI_B         = 0x71,
+    V850FAKE_QNX_AAP           = 0x72,
+    V850FAKE_QNX_WIFI          = 0x8f,
+    V850FAKE_QNX_MMP_DIAG_B    = 0xaa,
+    V850FAKE_QNX_V850_PROXY    = 0xab,
+    V850FAKE_QNX_XM_DATA       = 0xc6,
+    V850FAKE_QNX_MEDIA_SERVICE = 0xd0,
+    V850FAKE_QNX_HMI_C         = 0xe8,
+};
+
+struct V850FakeQnxClient {
+    uint8_t addr;
+    const char *name;
+};
+
+static const struct V850FakeQnxClient v850fake_qnx_clients[] = {
+    { V850FAKE_QNX_POWER_MANAGER, "PowerManager" },
+    { V850FAKE_QNX_SYSMGR,        "SYSMGR_MID" },
+    { V850FAKE_QNX_USBUPDT,       "USBUPDT_MID" },
+    { V850FAKE_QNX_TSI,           "TSI_MID" },
+    { V850FAKE_QNX_BROWSER_QUE_A, "BROWSER_QUE" },
+    { V850FAKE_QNX_BROWSER_QUE_B, "BROWSER_QUE" },
+    { V850FAKE_QNX_AQA,           "AQA_MID" },
+    { V850FAKE_QNX_HMI_A,         "HMI_MID" },
+    { V850FAKE_QNX_CAMERA,        "CAMERA_MID" },
+    { V850FAKE_QNX_NAVI_QUEUE,    "NAVI_QUEUE" },
+    { V850FAKE_QNX_NAVI_SPEED,    "NAVI_SPEED" },
+    { V850FAKE_QNX_MMP_DIAG_A,    "MMP_DIAG_MID" },
+    { V850FAKE_QNX_BT,            "BT_MID" },
+    { V850FAKE_QNX_HMI_B,         "HMI_MID" },
+    { V850FAKE_QNX_AAP,           "AAP_MID" },
+    { V850FAKE_QNX_WIFI,          "WIFI_MID" },
+    { V850FAKE_QNX_MMP_DIAG_B,    "MMP_DIAG_MID" },
+    { V850FAKE_QNX_V850_PROXY,    "V850_PROXY_MID" },
+    { V850FAKE_QNX_XM_DATA,       "XM_DATA_MID" },
+    { V850FAKE_QNX_MEDIA_SERVICE, "MediaService" },
+    { V850FAKE_QNX_HMI_C,         "HMI_MID" },
+};
+
+/* Name of the real QNX client at this address, for logging -- any
+ * byte, not just the ones named in v850fake_routes[] below. Returns
+ * "unknown" for a byte that didn't match a real client (e.g. 0x42,
+ * or any of the active TYPED/PASSTHROUGH keys -- see this enum's
+ * comment above). */
+static const char *v850fake_qnx_client_name(uint8_t addr)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(v850fake_qnx_clients); i++) {
+        if (v850fake_qnx_clients[i].addr == addr) {
+            return v850fake_qnx_clients[i].name;
+        }
+    }
+    return "unknown";
+}
+
+struct V850FakeRoute {
+    uint8_t key;
+    uint8_t module_id; /* unused for IGNORE */
+    uint8_t kind;
+};
+
+/*
+ * Wire type 1's dst-key routing table -- see this file's header
+ * comment. Keyed by the *destination* key only; src is a separate
+ * lookup into this same table for the TYPED kind. The active
+ * (TYPED/PASSTHROUGH) keys are still raw hex, not a
+ * V850FAKE_QNX_*-named constant: per the comment on that enum above,
+ * none of them matched a real QNX client address, so they don't yet
+ * have a confirmed name. Module 0x11 (key 0xa0) and module 0x25 (key
+ * 0x05) are the two exceptions with confirmed *behavior* (not QNX
+ * client names -- they're purely V850-internal): see the header
+ * comment's OPCID 0x62 and OPCID 0xa1 sections, dug out of
+ * SS_V850_Proxy and SS_PowerManager respectively. The rest are
+ * pending the same kind of dig into whichever module actually owns
+ * them.
+ */
+static const struct V850FakeRoute v850fake_routes[] = {
+    { 0x11, 0x07, V850FAKE_ROUTE_TYPED },
+    { 0x12, 0x08, V850FAKE_ROUTE_TYPED },
+    { 0xa7, 0x16, V850FAKE_ROUTE_TYPED },
+    { 0x06, 0x02, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x05, 0x25, V850FAKE_ROUTE_PASSTHROUGH }, /* OPCID 0xa1 -- see header */
+    { 0x51, 0x09, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0xa0, 0x11, V850FAKE_ROUTE_PASSTHROUGH }, /* OPCID 0x62 -- see header */
+    { 0x61, 0x05, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x07, 0x03, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x60, 0x06, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x41, 0x35, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x54, 0x36, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0xcf, 0x0e, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x0d, 0x2f, V850FAKE_ROUTE_PASSTHROUGH },
+    { 0x4f, 0x15, V850FAKE_ROUTE_PASSTHROUGH },
+    { V850FAKE_QNX_MEDIA_SERVICE, 0, V850FAKE_ROUTE_IGNORE },
+    { 0x42, 0, V850FAKE_ROUTE_IGNORE }, /* no matching QNX client found */
+    { V850FAKE_QNX_AQA, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_HMI_A, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_BT, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_HMI_B, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_MMP_DIAG_B, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_BROWSER_QUE_A, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_BROWSER_QUE_B, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_POWER_MANAGER, 0, V850FAKE_ROUTE_IGNORE },
+    { V850FAKE_QNX_NAVI_QUEUE, 0, V850FAKE_ROUTE_IGNORE },
+};
+
+struct V850FakeMsgId {
+    uint8_t module_id;
+    uint8_t msg_id;
+    uint16_t code;
+};
+
+/* Per-module message-id -> internal message code, for TYPED routes
+ * only -- see this file's header comment. */
+static const struct V850FakeMsgId v850fake_msg_ids[] = {
+    /* module 0x08 (key 0x12) */
+    { 0x08, 0x42, 0x0822 }, { 0x08, 0x20, 0x0824 }, { 0x08, 0x22, 0x0825 },
+    { 0x08, 0x44, 0x0826 }, { 0x08, 0x28, 0x0827 }, { 0x08, 0x2a, 0x0828 },
+    { 0x08, 0x40, 0x0829 }, { 0x08, 0x23, 0x082a },
+    { 0x08, 0x21, 0x0880 }, { 0x08, 0x29, 0x0881 }, { 0x08, 0x24, 0x0882 },
+    { 0x08, 0x2b, 0x0883 },
+    /* module 0x07 (key 0x11) */
+    { 0x07, 0x00, 0x0700 }, { 0x07, 0x01, 0x0701 },
+    { 0x07, 0x02, 0x0703 }, { 0x07, 0x03, 0x0704 },
+    /* module 0x16 (key 0xa7) */
+    { 0x16, 0xf1, 0x241f }, { 0x16, 0xf2, 0x2420 },
+    { 0x16, 0xf3, 0x2421 }, { 0x16, 0xf4, 0x2422 },
+};
+
+static const struct V850FakeRoute *v850fake_route_lookup(uint8_t key)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(v850fake_routes); i++) {
+        if (v850fake_routes[i].key == key) {
+            return &v850fake_routes[i];
+        }
+    }
+    return NULL;
+}
+
+static bool v850fake_msgid_lookup(uint8_t module_id, uint8_t msg_id,
+                                   uint16_t *code)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(v850fake_msg_ids); i++) {
+        if (v850fake_msg_ids[i].module_id == module_id &&
+            v850fake_msg_ids[i].msg_id == msg_id) {
+            *code = v850fake_msg_ids[i].code;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Queues `payload` (length `len`, <=128) as a type-2 reply to go out
+ * on the very next exchange -- see v850fake_arm_next_frame(). Zero-
+ * pads the rest of the payload, matching how every other frame here
+ * is built.
+ */
+static void v850fake_txq_push(V850FakeState *s, uint8_t type,
+                               const uint8_t *payload, uint8_t len)
+{
+    struct V850FakeTxEntry *e;
+
+    if (s->txq_count == V850FAKE_TXQ_LEN) {
+        qemu_log_mask(LOG_UNIMP,
+                      "v850fake: outgoing queue full, dropping type-%u "
+                      "message\n", type);
+        return;
+    }
+    e = &s->txq[(s->txq_head + s->txq_count) % V850FAKE_TXQ_LEN];
+    memset(e, 0, sizeof(*e));
+    e->type = type;
+    e->len = len;
+    memcpy(e->payload, payload, len);
+    s->txq_count++;
+}
+
+static void v850fake_queue_type2_reply(V850FakeState *s,
+                                        const uint8_t *payload, uint16_t len)
+{
+    v850fake_txq_push(s, 2, payload, (uint8_t)len);
+}
+
+/*
+ * Module-facing API (v850fake_priv.h). Queues one type-1 message
+ * `src`->`dst`/`id` with `len` data bytes. P[3] follows `mod`'s
+ * convention (data length, or total length for p3_is_total modules).
+ */
+void v850fake_send(struct V850FakeState *s, const V850FakeModule *mod,
+                   uint8_t src, uint8_t dst, uint8_t id,
+                   const uint8_t *data, uint8_t len)
+{
+    uint8_t payload[4 + V850FAKE_MSG_MAX_DATA];
+
+    if (len > V850FAKE_MSG_MAX_DATA) {
+        qemu_log_mask(LOG_UNIMP,
+                      "v850fake: %s: message too long (%u > %u), dropped\n",
+                      mod->name, len, V850FAKE_MSG_MAX_DATA);
+        return;
+    }
+    payload[0] = src;
+    payload[1] = dst;
+    payload[2] = id;
+    payload[3] = mod->p3_is_total ? len + 4 : len;
+    if (len) {
+        memcpy(payload + 4, data, len);
+    }
+    v850fake_txq_push(s, 1, payload, 4 + len);
+}
+
+/* Reply to `m`: same module, src/dst swapped. */
+void v850fake_reply(struct V850FakeState *s, const V850FakeModule *mod,
+                    const V850Msg *m, uint8_t id,
+                    const uint8_t *data, uint8_t len)
+{
+    v850fake_send(s, mod, m->dst, m->src, id, data, len);
+}
+
+/* "v850fake: wire1 src=.. dst=.. msg=.. [module] -- <text>" */
+void v850fake_log(const V850FakeModule *mod, const V850Msg *m,
+                  const char *fmt, ...)
+{
+    char text[256];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    qemu_log_mask(LOG_UNIMP,
+                  "v850fake: wire1 src=0x%02x(%s) dst=0x%02x(%s) "
+                  "msg=0x%02x [%s] -- %s\n",
+                  m->src, v850fake_qnx_client_name(m->src),
+                  m->dst, v850fake_qnx_client_name(m->dst), m->id,
+                  mod->name, text);
+}
+
+/*
+ * Modeled modules -- see this file's header comment. A module sees
+ * every non-ignored message addressed to its dst key; returning false
+ * from on_msg() means "not mine/not modeled", and the generic
+ * log-only handling below runs instead.
+ */
+static const V850FakeModule v850fake_generic = {
+    .name = "generic",
+};
+
+static const V850FakeModule *const v850fake_modules[] = {
+    &v850fake_mod_cal,
+    &v850fake_mod_pm,
+};
+
+static bool v850fake_try_module(V850FakeState *s, const V850Msg *m)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(v850fake_modules); i++) {
+        const V850FakeModule *mod = v850fake_modules[i];
+
+        if (mod->dst_key == m->dst && mod->on_msg) {
+            return mod->on_msg(s, mod, m);
+        }
+    }
+    return false;
+}
+
+static void v850fake_notify_link_up(V850FakeState *s)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(v850fake_modules); i++) {
+        if (v850fake_modules[i]->on_link_up) {
+            v850fake_modules[i]->on_link_up(s, v850fake_modules[i]);
+        }
+    }
+}
+
+/*
+ * Handles a received wire type 1 (routed message) -- see this file's
+ * header comment. Classifies by the dst key's route kind; modeled
+ * modules get first refusal (after the kind's own validity checks),
+ * everything else is only logged as what the real V850 would do
+ * (never posted anywhere, and, like the real one, never answered at
+ * the link level).
+ */
+static void v850fake_handle_wire1(V850FakeState *s)
+{
+    V850Msg m;
+    const struct V850FakeRoute *route;
+    uint16_t code;
+
+    m.src = s->rxbuf[12];
+    m.dst = s->rxbuf[13];
+    m.id = s->rxbuf[14];
+    m.p3 = s->rxbuf[15];
+    m.data = s->rxbuf + 16;
+    m.frame_len = rd_le16(s->rxbuf + 4);
+    m.data_len = m.frame_len >= 4 ? m.frame_len - 4 : 0;
+    route = v850fake_route_lookup(m.dst);
+
+    if (!route) {
+        v850fake_log(&v850fake_generic, &m,
+                     "dst key not in routing table, dropped");
+        return;
+    }
+
+    switch (route->kind) {
+    case V850FAKE_ROUTE_IGNORE:
+        v850fake_log(&v850fake_generic, &m, "kind 0 (ignored)");
+        break;
+
+    case V850FAKE_ROUTE_TYPED:
+        if (!v850fake_route_lookup(m.src)) {
+            v850fake_log(&v850fake_generic, &m,
+                         "typed route to module 0x%02x but src key not in "
+                         "table, dropped", route->module_id);
+            break;
+        }
+        if (!v850fake_msgid_lookup(route->module_id, m.id, &code)) {
+            v850fake_log(&v850fake_generic, &m,
+                         "typed route to module 0x%02x but msg id unknown, "
+                         "dropped", route->module_id);
+            break;
+        }
+        if (v850fake_try_module(s, &m)) {
+            break;
+        }
+        v850fake_log(&v850fake_generic, &m,
+                     "typed, module 0x%02x, internal message 0x%04x, "
+                     "len=%u -- module not modeled, no reply sent",
+                     route->module_id, code, m.p3);
+        break;
+
+    case V850FAKE_ROUTE_PASSTHROUGH:
+        if (v850fake_try_module(s, &m)) {
+            break;
+        }
+        v850fake_log(&v850fake_generic, &m,
+                     "pass-through, module 0x%02x, internal message 0x2410, "
+                     "len=%u (frame length, not P[3]=%u) -- module not "
+                     "modeled, no reply sent",
+                     route->module_id, m.frame_len, m.p3);
+        break;
+    }
+}
+
+/*
+ * Handles a received wire type 2 (control/bulk-transfer) payload --
+ * see this file's header comment for the command set and the
+ * receiving-side protocol we implement. s->rxbuf[12] is the
+ * sub-command (payload byte 0).
+ */
+static void v850fake_handle_wire2(V850FakeState *s)
+{
+    uint8_t cmd = s->rxbuf[12];
+
+    switch (cmd) {
+    case 0x01: { /* request: peer wants to send us a bulk transfer */
+        uint8_t transfer_id = s->rxbuf[13];
+        uint16_t chunk_count = rd_le16(s->rxbuf + 14);
+        uint32_t total_len = rd_be32(s->rxbuf + 20);
+        uint8_t reply[4];
+
+        s->bulk_rx_active = true;
+        s->bulk_rx_transfer_id = transfer_id;
+        s->bulk_rx_chunk_count = chunk_count;
+        s->bulk_rx_last_chunk = 0;
+
+        qemu_log_mask(LOG_UNIMP,
+                      "v850fake: wire2 REQUEST id=%u chunks=%u "
+                      "total_len=%u -- accepting (bulk-transfer payload "
+                      "not modeled)\n",
+                      transfer_id, chunk_count, total_len);
+
+        reply[0] = 0x81;
+        reply[1] = 0; /* status 0 = accept */
+        reply[2] = transfer_id;
+        reply[3] = 0;
+        v850fake_queue_type2_reply(s, reply, sizeof(reply));
+        break;
+    }
+
+    case 0x02: { /* data chunk */
+        uint8_t last_flag = s->rxbuf[13];
+        uint16_t chunk_num = rd_le16(s->rxbuf + 16);
+        uint16_t data_len = rd_le16(s->rxbuf + 18);
+        uint16_t expected;
+
+        if (!s->bulk_rx_active) {
+            qemu_log_mask(LOG_UNIMP,
+                          "v850fake: wire2 DATA chunk=%u with no active "
+                          "transfer -- ignoring\n", chunk_num);
+            break;
+        }
+
+        expected = s->bulk_rx_last_chunk + 1;
+        if (chunk_num != expected) {
+            uint8_t reply[4];
+
+            qemu_log_mask(LOG_UNIMP,
+                          "v850fake: wire2 DATA chunk=%u out of order "
+                          "(expected %u) -- requesting resend\n",
+                          chunk_num, expected);
+            reply[0] = 0x83;
+            reply[1] = 0xff;
+            wr_le16(reply + 2, expected);
+            v850fake_queue_type2_reply(s, reply, sizeof(reply));
+            break;
+        }
+
+        s->bulk_rx_last_chunk = chunk_num;
+        qemu_log_mask(LOG_UNIMP,
+                      "v850fake: wire2 DATA chunk=%u/%u len=%u last=%d "
+                      "-- accepted (payload not stored)\n",
+                      chunk_num, s->bulk_rx_chunk_count, data_len,
+                      !!last_flag);
+
+        if (last_flag) {
+            uint8_t reply[4];
+
+            qemu_log_mask(LOG_UNIMP,
+                          "v850fake: wire2 transfer id=%u complete\n",
+                          s->bulk_rx_transfer_id);
+            reply[0] = 0x83;
+            reply[1] = 1; /* success */
+            wr_le16(reply + 2, chunk_num);
+            v850fake_queue_type2_reply(s, reply, sizeof(reply));
+            s->bulk_rx_active = false;
+        }
+        break;
+    }
+
+    case 0x0f: { /* abort/end */
+        uint8_t transfer_id = s->rxbuf[13];
+
+        if (s->bulk_rx_active && transfer_id == s->bulk_rx_transfer_id) {
+            uint8_t reply[4];
+
+            qemu_log_mask(LOG_UNIMP, "v850fake: wire2 ABORT id=%u\n",
+                          transfer_id);
+            reply[0] = 0x83;
+            reply[1] = 3; /* abort/error */
+            wr_le16(reply + 2, s->bulk_rx_last_chunk);
+            v850fake_queue_type2_reply(s, reply, sizeof(reply));
+            s->bulk_rx_active = false;
+        } else {
+            qemu_log_mask(LOG_UNIMP,
+                          "v850fake: wire2 ABORT id=%u doesn't match "
+                          "active transfer -- ignoring\n", transfer_id);
+        }
+        break;
+    }
+
+    case 0x81:
+    case 0x83:
+        /* Replies to a bulk send *we* originated -- never happens,
+         * since we never issue our own 01 (no real app above us). */
+        qemu_log_mask(LOG_UNIMP,
+                      "v850fake: received wire2 reply 0x%02x -- we never "
+                      "originate a bulk send of our own, ignoring\n", cmd);
+        break;
+
+    default:
+        qemu_log_mask(LOG_UNIMP,
+                      "v850fake: received unhandled wire2 command 0x%02x\n",
+                      cmd);
+        break;
+    }
 }
 
 static void v850fake_process_frame(V850FakeState *s)
@@ -392,13 +1040,15 @@ static void v850fake_process_frame(V850FakeState *s)
         if (raw_ack == 1) {
             s->link_state = V850FAKE_LINK_UP;
             /*
-             * tx_seq stays at 1 -- it only advances when a real
-             * message is built (never, currently). See
-             * v850fake_arm_next_frame()'s comment.
+             * tx_seq stays at 1 (the handshake's own seq) until a real
+             * message is built, which advances it *before* using it --
+             * see v850fake_arm_next_frame()'s comment. Idle frames
+             * keep repeating 1 until then.
              */
             qemu_log_mask(LOG_UNIMP,
                           "v850fake: peer acked our seq=1 -- link up "
                           "(internal message 0x0231)\n");
+            v850fake_notify_link_up(s);
         }
         break;
 
@@ -444,16 +1094,10 @@ static void v850fake_process_frame(V850FakeState *s)
         case 0:
             break; /* idle/ack-only -- nothing to do */
         case 1:
-            qemu_log_mask(LOG_UNIMP,
-                          "v850fake: received wire type 1 (data chunk, "
-                          "len=%u) -- message layer not implemented\n",
-                          rd_le16(s->rxbuf + 4));
+            v850fake_handle_wire1(s);
             break;
         case 2:
-            qemu_log_mask(LOG_UNIMP,
-                          "v850fake: received wire type 2 control command "
-                          "0x%02x -- message layer not implemented\n",
-                          s->rxbuf[12]);
+            v850fake_handle_wire2(s);
             break;
         default:
             qemu_log_mask(LOG_UNIMP,
@@ -549,6 +1193,12 @@ static void v850fake_reset(DeviceState *dev)
     s->last_rx_seq = 0;
     s->tx_seq = 1;
     memset(s->rxbuf, 0, sizeof(s->rxbuf));
+    s->bulk_rx_active = false;
+    s->bulk_rx_transfer_id = 0;
+    s->bulk_rx_chunk_count = 0;
+    s->bulk_rx_last_chunk = 0;
+    s->txq_head = 0;
+    s->txq_count = 0;
 
     /* Arms the initial seq=1/ack=0/type=0 handshake-opener frame. */
     v850fake_arm_next_frame(s);
