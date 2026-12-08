@@ -97,6 +97,7 @@
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "framebuffer.h"
+#include "gles_wire.h"
 #include "system/address-spaces.h"
 #include "system/physmem.h"
 
@@ -590,6 +591,22 @@ static bool omap_dss_gfx_update(void *opaque)
     linesize = surface_stride(surface);
 
     base = s->regs[DISPC_GFX_BA0 / 4];
+    {   /* host-rendered (GLES offload) frame -> the buffer being scanned out */
+        static uint32_t last_seq;
+        static uint8_t *frame;
+        uint32_t fw, fh;
+        size_t fn;
+
+        if (!frame) {
+            frame = g_malloc(1920 * 1080 * 4);
+        }
+        fn = gles_host_take_frame(&last_seq, frame, 1920 * 1080 * 4, &fw, &fh);
+        if (fn && fw == width && fh == height) {
+            address_space_write(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED,
+                                frame, fn);
+            s->invalidate = 1;
+        }
+    }
     if (s->invalidate) {
         framebuffer_update_memory_section(&s->fbsection, s->sysmem, base,
                                           height, step);

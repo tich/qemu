@@ -34,6 +34,8 @@ arm_ss.add(files(
   'cpu32.c',
 ))
 
+arm_system_ss.add(files('gles_hook.c'))
+
 arm_ss.add(when: 'TARGET_AARCH64', if_true: files(
   'gengvec64.c',
   'translate-a64.c',
