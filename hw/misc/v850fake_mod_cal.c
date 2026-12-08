@@ -1066,140 +1066,130 @@ struct V850FakeCalEqData {
     uint8_t qwawndbsuppress;         /* id=777 off=1072 type=1 QWAWNDBSUPPRESS */
 };
 
-/* category 3 (lighting) -- 31 confirmed fields of this category's real schema entries; see reference/cal_properties.md */
+/* category 3 (lighting) -- 31 fields from SS_TSI's embedded schema (ids 778-808); 270 bytes */
 struct V850FakeCalLightingData {
     uint8_t header[14];        /* offset 0-13, contents unconfirmed */
-    uint8_t calibrate_lighting[2];  /* id=778 off=14 type=1 CALIBRATE_LIGHTING */
-    uint8_t main_disp_bright_inp_tbl[20]; /* id=779 off=16 type=19 MAIN_DISP_BRIGHT_INP_TBL */
-    uint8_t main_disp_bright_outp_tbl[38]; /* id=780 off=36 type=19 MAIN_DISP_BRIGHT_OUTP_TBL */
-    uint8_t main_disp_failsoft[2];  /* id=781 off=74 type=1 MAIN_DISP_FAILSOFT */
-    uint8_t dim_main_disp_daytime[2]; /* id=782 off=76 type=1 DIM_MAIN_DISP_DAYTIME */
-    uint8_t main_disp_lag_fil_le_thresh[2]; /* id=783 off=78 type=1 MAIN_DISP_LAG_FIL_LE_THRESH */
-    uint8_t main_disp_lag_fil_const[2]; /* id=784 off=80 type=1 MAIN_DISP_LAG_FIL_CONST */
-    uint8_t led_backlt_bright_inp_tbl[20]; /* id=785 off=82 type=19 LED_BACKLT_BRIGHT_INP_TBL */
-    uint8_t led_backlt_outp_tbl[38]; /* id=786 off=102 type=19 LED_BACKLT_OUTP_TBL */
-    uint8_t led_backlt_failsoft[2]; /* id=787 off=140 type=1 LED_BACKLT_FAILSOFT */
-    uint8_t led_backlt_lag_fil_le_thresh[2]; /* id=788 off=142 type=1 LED_BACKLT_LAG_FIL_LE_THRESH */
-    uint8_t led_backlt_lag_fil_const[2]; /* id=789 off=144 type=1 LED_BACKLT_LAG_FIL_CONST */
-    uint8_t aux_col_bright_inp_tbl[20]; /* id=790 off=146 type=19 AUX_COL_BRIGHT_INP_TBL */
-    uint8_t aux_col_bright_outp_tbl[38]; /* id=791 off=166 type=19 AUX_COL_BRIGHT_OUTP_TBL */
-    uint8_t aux_col_failsoft[2];    /* id=792 off=204 type=1 AUX_COL_FAILSOFT */
-    uint8_t aux_col_disp_daytime[2]; /* id=793 off=206 type=1 AUX_COL_DISP_DAYTIME */
-    uint8_t aux_col_lag_fil_le_thresh[2]; /* id=794 off=208 type=1 AUX_COL_LAG_FIL_LE_THRESH */
-    uint8_t aux_col_lag_fil_const[2]; /* id=795 off=210 type=1 AUX_COL_LAG_FIL_CONST */
-    uint8_t aux_brightness_select;   /* id=796 off=212 type=1 AUX_BRIGHTNESS_SELECT */
-    uint8_t welcome_light;           /* id=797 off=213 type=1 WELCOME_LIGHT */
-    uint8_t welcome_light_timeout;   /* id=798 off=214 type=1 WELCOME_LIGHT_TIMEOUT */
-    uint8_t welcome_light_big_timeout; /* id=799 off=215 type=1 WELCOME_LIGHT_BIG_TIMEOUT */
-    uint8_t night_panel_mode_enable; /* id=800 off=216 type=1 NIGHT_PANEL_MODE_ENABLE */
-    uint8_t night_panel_break_through_timer; /* id=801 off=217 type=1 NIGHT_PANEL_BREAK_THROUGH_TIMER */
-    uint8_t night_panel_display_illumination_slew_rate[2]; /* id=802 off=218 type=1 NIGHT_PANEL_DISPLAY_ILLUMINATION_SLEW_RATE */
-    uint8_t lighting_sw_version[4]; /* id=803 off=220 type=1 LIGHTING_SW_VERSION */
-    uint8_t navigation_display_off_feature[2]; /* id=804 off=224 type=1 NAVIGATION_DISPLAY_OFF_FEATURE */
-    uint8_t main_disp_failsoft_daytime[2]; /* id=805 off=226 type=1 MAIN_DISP_FAILSOFT_DAYTIME */
-    uint8_t main_disp_lag_fil_le_thresh_daytime[2]; /* id=806 off=228 type=1 MAIN_DISP_LAG_FIL_LE_THRESH_DAYTIME */
+    uint8_t calibrate_lighting[2];              /* id=778 off=14 type=1 CALIBRATE_LIGHTING */
+    uint8_t main_disp_bright_inp_tbl[20];       /* id=779 off=16 type=19 MAIN_DISP_BRIGHT_INP_TBL */
+    uint8_t main_disp_bright_outp_tbl[38];      /* id=780 off=36 type=19 MAIN_DISP_BRIGHT_OUTP_TBL */
+    uint8_t main_disp_failsoft[2];              /* id=781 off=74 type=1 MAIN_DISP_FAILSOFT */
+    uint8_t dim_main_disp_daytime[2];           /* id=782 off=76 type=1 DIM_MAIN_DISP_DAYTIME */
+    uint8_t main_disp_lag_fil_le_thresh[2];     /* id=783 off=78 type=1 MAIN_DISP_LAG_FIL_LE_THRESH */
+    uint8_t main_disp_lag_fil_const[2];         /* id=784 off=80 type=1 MAIN_DISP_LAG_FIL_CONST */
+    uint8_t led_backlt_bright_inp_tbl[20];      /* id=785 off=82 type=19 LED_BACKLT_BRIGHT_INP_TBL */
+    uint8_t led_backlt_outp_tbl[38];            /* id=786 off=102 type=19 LED_BACKLT_OUTP_TBL */
+    uint8_t led_backlt_failsoft[2];             /* id=787 off=140 type=1 LED_BACKLT_FAILSOFT */
+    uint8_t led_backlt_lag_fil_le_thresh[2];    /* id=788 off=142 type=1 LED_BACKLT_LAG_FIL_LE_THRESH */
+    uint8_t led_backlt_lag_fil_const[2];        /* id=789 off=144 type=1 LED_BACKLT_LAG_FIL_CONST */
+    uint8_t aux_col_bright_inp_tbl[20];         /* id=790 off=146 type=19 AUX_COL_BRIGHT_INP_TBL */
+    uint8_t aux_col_bright_outp_tbl[38];        /* id=791 off=166 type=19 AUX_COL_BRIGHT_OUTP_TBL */
+    uint8_t aux_col_failsoft[2];                /* id=792 off=204 type=1 AUX_COL_FAILSOFT */
+    uint8_t aux_col_disp_daytime[2];            /* id=793 off=206 type=1 AUX_COL_DISP_DAYTIME */
+    uint8_t aux_col_lag_fil_le_thresh[2];       /* id=794 off=208 type=1 AUX_COL_LAG_FIL_LE_THRESH */
+    uint8_t aux_col_lag_fil_const[2];           /* id=795 off=210 type=1 AUX_COL_LAG_FIL_CONST */
+    uint8_t aux_brightness_select;              /* id=796 off=212 type=1 AUX_BRIGHTNESS_SELECT */
+    uint8_t welcome_light;                      /* id=797 off=213 type=1 WELCOME_LIGHT */
+    uint8_t welcome_light_timeout;              /* id=798 off=214 type=1 WELCOME_LIGHT_TIMEOUT */
+    uint8_t welcome_light_big_timeout;          /* id=799 off=215 type=1 WELCOME_LIGHT_BIG_TIMEOUT */
+    uint8_t night_panel_mode_enable;            /* id=800 off=216 type=1 NIGHT_PANEL_MODE_ENABLE */
+    uint8_t night_panel_break_through_timer;    /* id=801 off=217 type=1 NIGHT_PANEL_BREAK_THROUGH_TIMER */
+    uint8_t night_panel_display_illumination_slew_rate[2];/* id=802 off=218 type=1 NIGHT_PANEL_DISPLAY_ILLUMINATION_SLEW_RATE */
+    uint8_t lighting_sw_version[4];             /* id=803 off=220 type=1 LIGHTING_SW_VERSION */
+    uint8_t navigation_display_off_feature[2];  /* id=804 off=224 type=1 NAVIGATION_DISPLAY_OFF_FEATURE */
+    uint8_t main_disp_failsoft_daytime[2];      /* id=805 off=226 type=1 MAIN_DISP_FAILSOFT_DAYTIME */
+    uint8_t main_disp_lag_fil_le_thresh_daytime[2];/* id=806 off=228 type=1 MAIN_DISP_LAG_FIL_LE_THRESH_DAYTIME */
     uint8_t main_disp_lag_fil_const_daytime[2]; /* id=807 off=230 type=1 MAIN_DISP_LAG_FIL_CONST_DAYTIME */
-    uint8_t main_disp_bright_outp_daytime_tbl; /* id=808 off=232 type=19 MAIN_DISP_BRIGHT_OUTP_DAYTIME_TBL */
+    uint8_t main_disp_bright_outp_daytime_tbl[38];/* id=808 off=232 type=19 MAIN_DISP_BRIGHT_OUTP_DAYTIME_TBL */
 };
 
-/* category 4 (system) -- 85 confirmed fields of this category's real schema entries; see reference/cal_properties.md */
+/* category 4 (system) -- 507 fields from SS_TSI's embedded schema (ids 809-1315); 818 bytes */
 struct V850FakeCalSystemData {
     uint8_t header[14];        /* offset 0-13, contents unconfirmed */
-    uint8_t calibrate_systems[2];   /* id=809 off=14 type=1 CALIBRATE_SYSTEMS */
-    uint8_t cgi_highspeed_tresponse_max; /* id=810 off=16 type=1 CGI_HIGHSPEED_TRESPONSE_MAX */
-    uint8_t cgi_lowspeed_tresponse_max; /* id=811 off=17 type=1 CGI_LOWSPEED_TRESPONSE_MAX */
-    uint8_t cgi_reset_threshold_count; /* id=812 off=18 type=1 CGI_RESET_THRESHOLD_COUNT */
-    uint8_t cgi_fp_reset_delay;      /* id=813 off=19 type=1 CGI_FP_RESET_DELAY */
-    uint8_t cgi_display_power_on_time; /* id=814 off=20 type=1 CGI_DISPLAY_POWER_ON_TIME */
-    uint8_t cntr_stack_wake_false_counter_threshold; /* id=815 off=21 type=1 CNTR_STACK_WAKE_FALSE_COUNTER_THRESHOLD */
-    uint8_t bus_off_recovery_delay_time; /* id=816 off=22 type=1 BUS_OFF_RECOVERY_DELAY_TIME */
-    uint8_t vnmf_periodic_rate;      /* id=817 off=23 type=1 VNMF_PERIODIC_RATE */
-    uint8_t node_comm_active_periodic_rate; /* id=818 off=24 type=1 NODE_COMM_ACTIVE_PERIODIC_RATE */
-    uint8_t enable_tx_module_substituion_status; /* id=819 off=25 type=1 ENABLE_TX_MODULE_SUBSTITUION_STATUS */
-    uint8_t enable_tx_infotainment_operation_allo; /* id=820 off=26 type=1 ENABLE_TX_INFOTAINMENT_OPERATION_ALLO */
-    uint8_t enable_tx_chime_command; /* id=821 off=27 type=1 ENABLE_TX_CHIME_COMMAND */
-    uint8_t enable_tx_chime_status;  /* id=822 off=28 type=1 ENABLE_TX_CHIME_STATUS */
-    uint8_t enable_tx_pers_chime_status; /* id=823 off=29 type=1 ENABLE_TX_PERS_CHIME_STATUS */
-    uint8_t enable_tx_time_of_day;   /* id=824 off=30 type=1 ENABLE_TX_TIME_OF_DAY */
-    uint8_t enable_tx_audio_master_amplifier_comm; /* id=825 off=31 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_COMM */
-    uint8_t enable_tx_audio_master_amplifier_sett; /* id=826 off=32 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_SETT */
-    uint8_t enable_tx_audio_master_amplifier_mute; /* id=827 off=33 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_MUTE */
-    uint8_t enable_tx_audio_master_arbitration_co; /* id=828 off=34 type=1 ENABLE_TX_AUDIO_MASTER_ARBITRATION_CO */
-    uint8_t enable_tx_phone_dial_command_1; /* id=829 off=35 type=1 ENABLE_TX_PHONE_DIAL_COMMAND_1 */
-    uint8_t enable_tx_phone_dial_command_2; /* id=830 off=36 type=1 ENABLE_TX_PHONE_DIAL_COMMAND_2 */
-    uint8_t enable_tx_auxiliary_nav_data_display; /* id=831 off=37 type=1 ENABLE_TX_AUXILIARY_NAV_DATA_DISPLAY */
-    uint8_t enable_tx_audio_master_amplifier_cont; /* id=832 off=38 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_CONT */
-    uint8_t enable_tx_remote_change_command; /* id=833 off=39 type=1 ENABLE_TX_REMOTE_CHANGE_COMMAND */
-    uint8_t enable_tx_advanced_remote_receiver_co; /* id=834 off=40 type=1 ENABLE_TX_ADVANCED_REMOTE_RECEIVER_CO */
+    uint8_t calibrate_systems[2];               /* id=809 off=14 type=1 CALIBRATE_SYSTEMS */
+    uint8_t cgi_highspeed_tresponse_max;        /* id=810 off=16 type=1 CGI_HIGHSPEED_TRESPONSE_MAX */
+    uint8_t cgi_lowspeed_tresponse_max;         /* id=811 off=17 type=1 CGI_LOWSPEED_TRESPONSE_MAX */
+    uint8_t cgi_reset_threshold_count;          /* id=812 off=18 type=1 CGI_RESET_THRESHOLD_COUNT */
+    uint8_t cgi_fp_reset_delay;                 /* id=813 off=19 type=1 CGI_FP_RESET_DELAY */
+    uint8_t cgi_display_power_on_time;          /* id=814 off=20 type=1 CGI_DISPLAY_POWER_ON_TIME */
+    uint8_t cntr_stack_wake_false_counter_threshold;/* id=815 off=21 type=1 CNTR_STACK_WAKE_FALSE_COUNTER_THRESHOLD */
+    uint8_t bus_off_recovery_delay_time;        /* id=816 off=22 type=1 BUS_OFF_RECOVERY_DELAY_TIME */
+    uint8_t vnmf_periodic_rate;                 /* id=817 off=23 type=1 VNMF_PERIODIC_RATE */
+    uint8_t node_comm_active_periodic_rate;     /* id=818 off=24 type=1 NODE_COMM_ACTIVE_PERIODIC_RATE */
+    uint8_t enable_tx_module_substituion_status;/* id=819 off=25 type=1 ENABLE_TX_MODULE_SUBSTITUION_STATUS */
+    uint8_t enable_tx_infotainment_operation_allo;/* id=820 off=26 type=1 ENABLE_TX_INFOTAINMENT_OPERATION_ALLO */
+    uint8_t enable_tx_chime_command;            /* id=821 off=27 type=1 ENABLE_TX_CHIME_COMMAND */
+    uint8_t enable_tx_chime_status;             /* id=822 off=28 type=1 ENABLE_TX_CHIME_STATUS */
+    uint8_t enable_tx_pers_chime_status;        /* id=823 off=29 type=1 ENABLE_TX_PERS_CHIME_STATUS */
+    uint8_t enable_tx_time_of_day;              /* id=824 off=30 type=1 ENABLE_TX_TIME_OF_DAY */
+    uint8_t enable_tx_audio_master_amplifier_comm;/* id=825 off=31 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_COMM */
+    uint8_t enable_tx_audio_master_amplifier_sett;/* id=826 off=32 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_SETT */
+    uint8_t enable_tx_audio_master_amplifier_mute;/* id=827 off=33 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_MUTE */
+    uint8_t enable_tx_audio_master_arbitration_co;/* id=828 off=34 type=1 ENABLE_TX_AUDIO_MASTER_ARBITRATION_CO */
+    uint8_t enable_tx_phone_dial_command_1;     /* id=829 off=35 type=1 ENABLE_TX_PHONE_DIAL_COMMAND_1 */
+    uint8_t enable_tx_phone_dial_command_2;     /* id=830 off=36 type=1 ENABLE_TX_PHONE_DIAL_COMMAND_2 */
+    uint8_t enable_tx_auxiliary_nav_data_display;/* id=831 off=37 type=1 ENABLE_TX_AUXILIARY_NAV_DATA_DISPLAY */
+    uint8_t enable_tx_audio_master_amplifier_cont;/* id=832 off=38 type=1 ENABLE_TX_AUDIO_MASTER_AMPLIFIER_CONT */
+    uint8_t enable_tx_remote_change_command;    /* id=833 off=39 type=1 ENABLE_TX_REMOTE_CHANGE_COMMAND */
+    uint8_t enable_tx_advanced_remote_receiver_co;/* id=834 off=40 type=1 ENABLE_TX_ADVANCED_REMOTE_RECEIVER_CO */
     uint8_t enable_tx_voice_recognition_status; /* id=835 off=41 type=1 ENABLE_TX_VOICE_RECOGNITION_STATUS */
-    uint8_t enable_tx_rear_seat_audio_status; /* id=836 off=42 type=1 ENABLE_TX_REAR_SEAT_AUDIO_STATUS */
-    uint8_t enable_tx_remote_receiver_control; /* id=837 off=43 type=1 ENABLE_TX_REMOTE_RECEIVER_CONTROL */
-    uint8_t enable_tx_onstar_voice_prompt_status; /* id=838 off=44 type=1 ENABLE_TX_ONSTAR_VOICE_PROMPT_STATUS */
-    uint8_t enable_tx_uudt_resp_rom_irc_chm; /* id=839 off=45 type=1 ENABLE_TX_UUDT_RESP_ROM_IRC_CHM */
-    uint8_t enable_tx_vnmf_irc_chm;  /* id=840 off=46 type=1 ENABLE_TX_VNMF_IRC_CHM */
-    uint8_t enable_rx_system_power_mode; /* id=841 off=47 type=1 ENABLE_RX_SYSTEM_POWER_MODE */
+    uint8_t enable_tx_rear_seat_audio_status;   /* id=836 off=42 type=1 ENABLE_TX_REAR_SEAT_AUDIO_STATUS */
+    uint8_t enable_tx_remote_receiver_control;  /* id=837 off=43 type=1 ENABLE_TX_REMOTE_RECEIVER_CONTROL */
+    uint8_t enable_tx_onstar_voice_prompt_status;/* id=838 off=44 type=1 ENABLE_TX_ONSTAR_VOICE_PROMPT_STATUS */
+    uint8_t enable_tx_uudt_resp_rom_irc_chm;    /* id=839 off=45 type=1 ENABLE_TX_UUDT_RESP_ROM_IRC_CHM */
+    uint8_t enable_tx_vnmf_irc_chm;             /* id=840 off=46 type=1 ENABLE_TX_VNMF_IRC_CHM */
+    uint8_t enable_rx_system_power_mode;        /* id=841 off=47 type=1 ENABLE_RX_SYSTEM_POWER_MODE */
     uint8_t enable_rx_system_power_mode_backup; /* id=842 off=48 type=1 ENABLE_RX_SYSTEM_POWER_MODE_BACKUP */
-    uint8_t enable_rx_chime_command; /* id=843 off=49 type=1 ENABLE_RX_CHIME_COMMAND */
-    uint8_t enable_rx_chime_status;  /* id=844 off=50 type=1 ENABLE_RX_CHIME_STATUS */
-    uint8_t enable_rx_dimming_information; /* id=845 off=51 type=1 ENABLE_RX_DIMMING_INFORMATION */
-    uint8_t enable_rx_vin_digits_2_to_9; /* id=846 off=52 type=1 ENABLE_RX_VIN_DIGITS_2_TO_9 */
-    uint8_t enable_rx_vin_digits_10_to_17; /* id=847 off=53 type=1 ENABLE_RX_VIN_DIGITS_10_TO_17 */
-    uint8_t enable_rx_hs_device_information; /* id=848 off=54 type=1 ENABLE_RX_HS_DEVICE_INFORMATION */
-    uint8_t enable_rx_display_measurement_system; /* id=849 off=55 type=1 ENABLE_RX_DISPLAY_MEASUREMENT_SYSTEM */
-    uint8_t enable_rx_driver_door_status; /* id=850 off=56 type=1 ENABLE_RX_DRIVER_DOOR_STATUS */
-    uint8_t enable_rx_passenger_door_status; /* id=851 off=57 type=1 ENABLE_RX_PASSENGER_DOOR_STATUS */
-    uint8_t enable_rx_left_rear_door_status; /* id=852 off=58 type=1 ENABLE_RX_LEFT_REAR_DOOR_STATUS */
-    uint8_t enable_rx_right_rear_door_status; /* id=853 off=59 type=1 ENABLE_RX_RIGHT_REAR_DOOR_STATUS */
-    uint8_t enable_rx_transmission_gear_informati; /* id=854 off=60 type=1 ENABLE_RX_TRANSMISSION_GEAR_INFORMATI */
+    uint8_t enable_rx_chime_command;            /* id=843 off=49 type=1 ENABLE_RX_CHIME_COMMAND */
+    uint8_t enable_rx_chime_status;             /* id=844 off=50 type=1 ENABLE_RX_CHIME_STATUS */
+    uint8_t enable_rx_dimming_information;      /* id=845 off=51 type=1 ENABLE_RX_DIMMING_INFORMATION */
+    uint8_t enable_rx_vin_digits_2_to_9;        /* id=846 off=52 type=1 ENABLE_RX_VIN_DIGITS_2_TO_9 */
+    uint8_t enable_rx_vin_digits_10_to_17;      /* id=847 off=53 type=1 ENABLE_RX_VIN_DIGITS_10_TO_17 */
+    uint8_t enable_rx_hs_device_information;    /* id=848 off=54 type=1 ENABLE_RX_HS_DEVICE_INFORMATION */
+    uint8_t enable_rx_display_measurement_system;/* id=849 off=55 type=1 ENABLE_RX_DISPLAY_MEASUREMENT_SYSTEM */
+    uint8_t enable_rx_driver_door_status;       /* id=850 off=56 type=1 ENABLE_RX_DRIVER_DOOR_STATUS */
+    uint8_t enable_rx_passenger_door_status;    /* id=851 off=57 type=1 ENABLE_RX_PASSENGER_DOOR_STATUS */
+    uint8_t enable_rx_left_rear_door_status;    /* id=852 off=58 type=1 ENABLE_RX_LEFT_REAR_DOOR_STATUS */
+    uint8_t enable_rx_right_rear_door_status;   /* id=853 off=59 type=1 ENABLE_RX_RIGHT_REAR_DOOR_STATUS */
+    uint8_t enable_rx_transmission_gear_informati;/* id=854 off=60 type=1 ENABLE_RX_TRANSMISSION_GEAR_INFORMATI */
     uint8_t enable_rx_vehicle_speed_infrmation; /* id=855 off=61 type=1 ENABLE_RX_VEHICLE_SPEED_INFRMATION */
-    uint8_t enable_rx_pers_chime_request; /* id=856 off=62 type=1 ENABLE_RX_PERS_CHIME_REQUEST */
-    uint8_t enable_rx_steering_wheel_angle; /* id=857 off=63 type=1 ENABLE_RX_STEERING_WHEEL_ANGLE */
-    uint8_t enable_rx_digital_audio_receiver_stat; /* id=858 off=64 type=1 ENABLE_RX_DIGITAL_AUDIO_RECEIVER_STAT */
-    uint8_t enable_rx_rear_seat_entertainment_sta; /* id=859 off=65 type=1 ENABLE_RX_REAR_SEAT_ENTERTAINMENT_STA */
-    uint8_t enable_rx_personalization_information; /* id=860 off=66 type=1 ENABLE_RX_PERSONALIZATION_INFORMATION */
-    uint8_t enable_rx_usdt_rq_to_all_ls_ecus; /* id=861 off=67 type=1 ENABLE_RX_USDT_RQ_TO_ALL_LS_ECUS */
-    uint8_t enable_rx_phone_status;  /* id=862 off=68 type=1 ENABLE_RX_PHONE_STATUS */
-    uint8_t enable_rx_auxiliary_nav_data_display; /* id=863 off=69 type=1 ENABLE_RX_AUXILIARY_NAV_DATA_DISPLAY */
-    uint8_t enable_rx_audio_amplifier_status; /* id=864 off=70 type=1 ENABLE_RX_AUDIO_AMPLIFIER_STATUS */
-    uint8_t enable_rx_rear_seat_audio_command_1; /* id=865 off=71 type=1 ENABLE_RX_REAR_SEAT_AUDIO_COMMAND_1 */
-    uint8_t enable_rx_remote_changer_status; /* id=866 off=72 type=1 ENABLE_RX_REMOTE_CHANGER_STATUS */
-    uint8_t enable_rx_remote_change_media_status; /* id=867 off=73 type=1 ENABLE_RX_REMOTE_CHANGE_MEDIA_STATUS */
-    uint8_t enable_rx_audio_source_status; /* id=868 off=74 type=1 ENABLE_RX_AUDIO_SOURCE_STATUS */
-    uint8_t enable_rx_remote_receiver_status; /* id=869 off=75 type=1 ENABLE_RX_REMOTE_RECEIVER_STATUS */
-    uint8_t enable_rx_remote_receiver_channel_sta; /* id=870 off=76 type=1 ENABLE_RX_REMOTE_RECEIVER_CHANNEL_STA */
-    uint8_t enable_rx_remote_receiver_preset_info; /* id=871 off=77 type=1 ENABLE_RX_REMOTE_RECEIVER_PRESET_INFO */
+    uint8_t enable_rx_pers_chime_request;       /* id=856 off=62 type=1 ENABLE_RX_PERS_CHIME_REQUEST */
+    uint8_t enable_rx_steering_wheel_angle;     /* id=857 off=63 type=1 ENABLE_RX_STEERING_WHEEL_ANGLE */
+    uint8_t enable_rx_digital_audio_receiver_stat;/* id=858 off=64 type=1 ENABLE_RX_DIGITAL_AUDIO_RECEIVER_STAT */
+    uint8_t enable_rx_rear_seat_entertainment_sta;/* id=859 off=65 type=1 ENABLE_RX_REAR_SEAT_ENTERTAINMENT_STA */
+    uint8_t enable_rx_personalization_information;/* id=860 off=66 type=1 ENABLE_RX_PERSONALIZATION_INFORMATION */
+    uint8_t enable_rx_usdt_rq_to_all_ls_ecus;   /* id=861 off=67 type=1 ENABLE_RX_USDT_RQ_TO_ALL_LS_ECUS */
+    uint8_t enable_rx_phone_status;             /* id=862 off=68 type=1 ENABLE_RX_PHONE_STATUS */
+    uint8_t enable_rx_auxiliary_nav_data_display;/* id=863 off=69 type=1 ENABLE_RX_AUXILIARY_NAV_DATA_DISPLAY */
+    uint8_t enable_rx_audio_amplifier_status;   /* id=864 off=70 type=1 ENABLE_RX_AUDIO_AMPLIFIER_STATUS */
+    uint8_t enable_rx_rear_seat_audio_command_1;/* id=865 off=71 type=1 ENABLE_RX_REAR_SEAT_AUDIO_COMMAND_1 */
+    uint8_t enable_rx_remote_changer_status;    /* id=866 off=72 type=1 ENABLE_RX_REMOTE_CHANGER_STATUS */
+    uint8_t enable_rx_remote_change_media_status;/* id=867 off=73 type=1 ENABLE_RX_REMOTE_CHANGE_MEDIA_STATUS */
+    uint8_t enable_rx_audio_source_status;      /* id=868 off=74 type=1 ENABLE_RX_AUDIO_SOURCE_STATUS */
+    uint8_t enable_rx_remote_receiver_status;   /* id=869 off=75 type=1 ENABLE_RX_REMOTE_RECEIVER_STATUS */
+    uint8_t enable_rx_remote_receiver_channel_sta;/* id=870 off=76 type=1 ENABLE_RX_REMOTE_RECEIVER_CHANNEL_STA */
+    uint8_t enable_rx_remote_receiver_preset_info;/* id=871 off=77 type=1 ENABLE_RX_REMOTE_RECEIVER_PRESET_INFO */
     uint8_t enable_rx_remote_receiver_status_2; /* id=872 off=78 type=1 ENABLE_RX_REMOTE_RECEIVER_STATUS_2 */
-    uint8_t enable_rx_onstar_voice_prompt_request; /* id=873 off=79 type=1 ENABLE_RX_ONSTAR_VOICE_PROMPT_REQUEST */
-    uint8_t enable_rx_onstar_min_digits_1_15; /* id=874 off=80 type=1 ENABLE_RX_ONSTAR_MIN_DIGITS_1_15 */
-    uint8_t enable_rx_onstar_min_digits_16_30; /* id=875 off=81 type=1 ENABLE_RX_ONSTAR_MIN_DIGITS_16_30 */
-    uint8_t enable_rx_usdt_req_to_irc_chm; /* id=876 off=82 type=1 ENABLE_RX_USDT_REQ_TO_IRC_CHM */
-    uint8_t steering_wheel_control_map_voice_ptt_answer_call; /* id=877 off=83 type=1 STEERING_WHEEL_CONTROL_MAP_VOICE_PTT_ANSWER_CALL */
-    uint8_t steering_wheel_control_map_volume_plus; /* id=878 off=84 type=1 STEERING_WHEEL_CONTROL_MAP_VOLUME_PLUS */
-    uint8_t steering_wheel_control_map_volume_minus; /* id=879 off=85 type=1 STEERING_WHEEL_CONTROL_MAP_VOLUME_MINUS */
-    uint8_t steering_wheel_control_map_source; /* id=880 off=86 type=1 STEERING_WHEEL_CONTROL_MAP_SOURCE */
-    uint8_t steering_wheel_control_map_next; /* id=881 off=87 type=1 STEERING_WHEEL_CONTROL_MAP_NEXT */
-    uint8_t steering_wheel_control_map_previous; /* id=882 off=88 type=1 STEERING_WHEEL_CONTROL_MAP_PREVIOUS */
-    uint8_t steering_wheel_control_map_mute_end_reject_call; /* id=883 off=89 type=1 STEERING_WHEEL_CONTROL_MAP_MUTE_END_REJECT_CALL */
-    uint8_t hvac_radio_display_enable; /* id=884 off=90 type=1 HVAC_RADIO_DISPLAY_ENABLE */
-    uint8_t accessory_power_timer;   /* id=885 off=91 type=1 ACCESSORY_POWER_TIMER */
-    uint8_t rsa_present;             /* id=886 off=92 type=1 RSA_PRESENT */
-    uint8_t rsa_amp_mute_time;       /* id=887 off=93 type=1 RSA_AMP_MUTE_TIME */
-    uint8_t tv_tuner_present;        /* id=888 off=94 type=1 TV_TUNER_PRESENT */
-    uint8_t dmb_present;             /* id=889 off=95 type=1 DMB_PRESENT */
-    uint8_t dab_present;             /* id=890 off=96 type=1 DAB_PRESENT */
-    uint8_t am_fm_antenna_type;      /* id=891 off=97 type=1 AM_FM_ANTENNA_TYPE */
-    uint8_t phone_support;           /* id=892 off=98 type=1 PHONE_SUPPORT */
-    uint8_t xm_disable;              /* id=893 off=99 type=1 XM_DISABLE */
-    /*
-     * Everything below (ids 894-1315, offsets 100-817) comes from the
-     * complete 1583-record schema table compiled into SS_TSI
-     * (file offset 0x15f64, 72-byte records; the SS_CalReader_Utility
-     * copy this struct was first built from is only valid up to id 893).
-     * Sizes are empirical like above: the gap to the next record's
-     * offset; the last field (XM_WEATHER_ALERTS) is assumed 1 byte.
-     * Every value is left zero except ROTARY_TOUCH_HMI -- zero means
-     * "unknown", not "the real calibrated value".
-     */
+    uint8_t enable_rx_onstar_voice_prompt_request;/* id=873 off=79 type=1 ENABLE_RX_ONSTAR_VOICE_PROMPT_REQUEST */
+    uint8_t enable_rx_onstar_min_digits_1_15;   /* id=874 off=80 type=1 ENABLE_RX_ONSTAR_MIN_DIGITS_1_15 */
+    uint8_t enable_rx_onstar_min_digits_16_30;  /* id=875 off=81 type=1 ENABLE_RX_ONSTAR_MIN_DIGITS_16_30 */
+    uint8_t enable_rx_usdt_req_to_irc_chm;      /* id=876 off=82 type=1 ENABLE_RX_USDT_REQ_TO_IRC_CHM */
+    uint8_t steering_wheel_control_map_voice_ptt_answer_call;/* id=877 off=83 type=1 STEERING_WHEEL_CONTROL_MAP_VOICE_PTT_ANSWER_CALL */
+    uint8_t steering_wheel_control_map_volume_plus;/* id=878 off=84 type=1 STEERING_WHEEL_CONTROL_MAP_VOLUME_PLUS */
+    uint8_t steering_wheel_control_map_volume_minus;/* id=879 off=85 type=1 STEERING_WHEEL_CONTROL_MAP_VOLUME_MINUS */
+    uint8_t steering_wheel_control_map_source;  /* id=880 off=86 type=1 STEERING_WHEEL_CONTROL_MAP_SOURCE */
+    uint8_t steering_wheel_control_map_next;    /* id=881 off=87 type=1 STEERING_WHEEL_CONTROL_MAP_NEXT */
+    uint8_t steering_wheel_control_map_previous;/* id=882 off=88 type=1 STEERING_WHEEL_CONTROL_MAP_PREVIOUS */
+    uint8_t steering_wheel_control_map_mute_end_reject_call;/* id=883 off=89 type=1 STEERING_WHEEL_CONTROL_MAP_MUTE_END_REJECT_CALL */
+    uint8_t hvac_radio_display_enable;          /* id=884 off=90 type=1 HVAC_RADIO_DISPLAY_ENABLE */
+    uint8_t accessory_power_timer;              /* id=885 off=91 type=1 ACCESSORY_POWER_TIMER */
+    uint8_t rsa_present;                        /* id=886 off=92 type=1 RSA_PRESENT */
+    uint8_t rsa_amp_mute_time;                  /* id=887 off=93 type=1 RSA_AMP_MUTE_TIME */
+    uint8_t tv_tuner_present;                   /* id=888 off=94 type=1 TV_TUNER_PRESENT */
+    uint8_t dmb_present;                        /* id=889 off=95 type=1 DMB_PRESENT */
+    uint8_t dab_present;                        /* id=890 off=96 type=1 DAB_PRESENT */
+    uint8_t am_fm_antenna_type;                 /* id=891 off=97 type=1 AM_FM_ANTENNA_TYPE */
+    uint8_t phone_support;                      /* id=892 off=98 type=1 PHONE_SUPPORT */
+    uint8_t xm_disable;                         /* id=893 off=99 type=1 XM_DISABLE */
     uint8_t xm_album_art_options_menu;          /* id=894 off=100 type=1 XM_ALBUM_ART_OPTIONS_MENU */
     uint8_t pdi_enabled;                        /* id=895 off=101 type=1 PDI_ENABLED */
     uint8_t microphone_type;                    /* id=896 off=102 type=1 MICROPHONE_TYPE */
@@ -1246,8 +1236,10 @@ struct V850FakeCalSystemData {
     uint8_t t_sensor2_exit_level_5;             /* id=937 off=143 type=1 T_SENSOR2_EXIT_LEVEL_5 */
     uint8_t t_sensor2_exit_level_6;             /* id=938 off=144 type=1 T_SENSOR2_EXIT_LEVEL_6 */
     uint8_t decrement_volume_time;              /* id=939 off=145 type=1 DECREMENT_VOLUME_TIME */
-    uint8_t increment_volume_time[2];           /* id=940 off=146 type=1 INCREMENT_VOLUME_TIME */
-    uint8_t num_polled_samples_for_avg_vol_calc[2];/* id=942 off=148 type=1 NUM_POLLED_SAMPLES_FOR_AVG_VOL_CALC */
+    uint8_t increment_volume_time;              /* id=940 off=146 type=1 INCREMENT_VOLUME_TIME */
+    uint8_t min_threshold_vol_avg_vol_calc;     /* id=941 off=147 type=1 MIN_THRESHOLD_VOL_AVG_VOL_CALC */
+    uint8_t num_polled_samples_for_avg_vol_calc;/* id=942 off=148 type=1 NUM_POLLED_SAMPLES_FOR_AVG_VOL_CALC */
+    uint8_t min_vol_level_vol_reduction;        /* id=943 off=149 type=1 MIN_VOL_LEVEL_VOL_REDUCTION */
     uint8_t display_config;                     /* id=944 off=150 type=1 DISPLAY_CONFIG */
     uint8_t odi_cust_fu40_ind01_enabled;        /* id=945 off=151 type=1 ODI_CUST_FU40_IND01_ENABLED */
     uint8_t odi_cust_fu40_ind02_enabled;        /* id=946 off=152 type=1 ODI_CUST_FU40_IND02_ENABLED */
@@ -1339,7 +1331,10 @@ struct V850FakeCalSystemData {
     uint8_t bus_off_dtc_failure_count_ms;       /* id=1032 off=238 type=1 BUS_OFF_DTC_FAILURE_COUNT_MS */
     uint8_t bus_off_dtc_failure_timer_ls;       /* id=1033 off=239 type=1 BUS_OFF_DTC_FAILURE_TIMER_LS */
     uint8_t bus_off_dtc_failure_timer_ms;       /* id=1034 off=240 type=1 BUS_OFF_DTC_FAILURE_TIMER_MS */
-    uint8_t net_list_movement_threshold[11];    /* id=1035 off=241 type=1 NET_LIST_MOVEMENT_THRESHOLD */
+    uint8_t net_list_movement_threshold;        /* id=1035 off=241 type=1 NET_LIST_MOVEMENT_THRESHOLD */
+    uint8_t list_movement_time_window[2];       /* id=1036 off=242 type=1 LIST_MOVEMENT_TIME_WINDOW */
+    uint8_t aa_rotary_end_threshold[4];         /* id=1037 off=244 type=1 AA_ROTARY_END_THRESHOLD */
+    uint8_t system_sw_version[4];               /* id=1038 off=248 type=1 SYSTEM_SW_VERSION */
     uint8_t oat_display_enable;                 /* id=1039 off=252 type=1 OAT_DISPLAY_ENABLE */
     uint8_t list_repeat_time_threshold;         /* id=1040 off=253 type=1 LIST_REPEAT_TIME_THRESHOLD */
     uint8_t page_repeat_time_threshold;         /* id=1041 off=254 type=1 PAGE_REPEAT_TIME_THRESHOLD */
@@ -1351,7 +1346,8 @@ struct V850FakeCalSystemData {
     uint8_t confirmation_beep_audio_feedback_status;/* id=1047 off=260 type=1 CONFIRMATION_BEEP_AUDIO_FEEDBACK_STATUS */
     uint8_t crank_handling;                     /* id=1048 off=261 type=1 CRANK_HANDLING */
     uint8_t fan_control;                        /* id=1049 off=262 type=1 FAN_CONTROL */
-    uint8_t man_mode[22];                       /* id=1050 off=263 type=1 MAN_MODE */
+    uint8_t man_mode;                           /* id=1050 off=263 type=1 MAN_MODE */
+    uint8_t touch_hvac_controls_active[21];     /* id=1051 off=264 type=21 TOUCH_HVAC_CONTROLS_ACTIVE */
     uint8_t touch_hvac_controls_function[21];   /* id=1052 off=285 type=21 TOUCH_HVAC_CONTROLS_FUNCTION */
     uint8_t hvac_controls_frame_leftbank[4];    /* id=1053 off=306 type=4 HVAC_CONTROLS_FRAME_LEFTBANK */
     uint8_t hvac_controls_frame_rightbank[4];   /* id=1054 off=310 type=4 HVAC_CONTROLS_FRAME_RIGHTBANK */
@@ -1377,7 +1373,8 @@ struct V850FakeCalSystemData {
     uint8_t energy_summary_popup_request_wait_timer;/* id=1074 off=333 type=1 ENERGY_SUMMARY_POPUP_REQUEST_WAIT_TIMER */
     uint8_t energy_summary_popup_display_timer; /* id=1075 off=334 type=1 ENERGY_SUMMARY_POPUP_DISPLAY_TIMER */
     uint8_t energy_summary_exit_popup_options_menu;/* id=1076 off=335 type=1 ENERGY_SUMMARY_EXIT_POPUP_OPTIONS_MENU */
-    uint8_t energy_info_feature_enable[4];      /* id=1077 off=336 type=1 ENERGY_INFO_FEATURE_ENABLE */
+    uint8_t energy_info_feature_enable[2];      /* id=1077 off=336 type=1 ENERGY_INFO_FEATURE_ENABLE */
+    uint8_t max_allowed_fuel_economy_display[2];/* id=1078 off=338 type=1 MAX_ALLOWED_FUEL_ECONOMY_DISPLAY */
     uint8_t fuel_used_digits_displayed;         /* id=1079 off=340 type=1 FUEL_USED_DIGITS_DISPLAYED */
     uint8_t dynamic_data_retry_response_timer;  /* id=1080 off=341 type=1 DYNAMIC_DATA_RETRY_RESPONSE_TIMER */
     uint8_t critical_state_of_charge_enable;    /* id=1081 off=342 type=1 CRITICAL_STATE_OF_CHARGE_ENABLE */
@@ -1399,6 +1396,7 @@ struct V850FakeCalSystemData {
      * SS_TSI's own nonzero test (HMI_AL also forwards this cal to
      * SS_TSI: "Message sent to TSI module on Rotary Touch cal value").
      */
+
     uint8_t rotary_touch_hmi;                   /* id=1089 off=350 type=1 ROTARY_TOUCH_HMI */
     uint8_t k_hybrid_display_enable;            /* id=1090 off=351 type=1 K_HYBRID_DISPLAY_ENABLE */
     uint8_t hybrid_logo_screen_timer;           /* id=1091 off=352 type=1 HYBRID_LOGO_SCREEN_TIMER */
@@ -1437,7 +1435,8 @@ struct V850FakeCalSystemData {
     uint8_t odi_cust_fu41_ind08_enabled;        /* id=1124 off=385 type=1 ODI_CUST_FU41_IND08_ENABLED */
     uint8_t odi_cust_fu41_ind09_enabled;        /* id=1125 off=386 type=1 ODI_CUST_FU41_IND09_ENABLED */
     uint8_t odi_cust_fu41_ind10_enabled;        /* id=1126 off=387 type=1 ODI_CUST_FU41_IND10_ENABLED */
-    uint8_t vr_verbose_mode_enable[4];          /* id=1127 off=388 type=1 VR_VERBOSE_MODE_ENABLE */
+    uint8_t vr_verbose_mode_enable[2];          /* id=1127 off=388 type=1 VR_VERBOSE_MODE_ENABLE */
+    uint8_t tire_cal_tuning[2];                 /* id=1128 off=390 type=1 TIRE_CAL_TUNING */
     uint8_t data_channel_sid;                   /* id=1129 off=392 type=1 DATA_CHANNEL_SID */
     uint8_t data_channel_appid;                 /* id=1130 off=393 type=1 DATA_CHANNEL_APPID */
     uint8_t popup_timeout;                      /* id=1131 off=394 type=1 POPUP_TIMEOUT */
@@ -1516,7 +1515,8 @@ struct V850FakeCalSystemData {
     uint8_t propulsion_mode_text_color_hybrid_power_4wd;/* id=1204 off=467 type=1 PROPULSION_MODE_TEXT_COLOR_HYBRID_POWER_4WD */
     uint8_t propulsion_mode_text_color_charging_2wd;/* id=1205 off=468 type=1 PROPULSION_MODE_TEXT_COLOR_CHARGING_2WD */
     uint8_t propulsion_mode_text_color_charging_4wd;/* id=1206 off=469 type=1 PROPULSION_MODE_TEXT_COLOR_CHARGING_4WD */
-    uint8_t radio_not_programmed_message_display[4];/* id=1207 off=470 type=1 RADIO_NOT_PROGRAMMED_MESSAGE_DISPLAY */
+    uint8_t radio_not_programmed_message_display[2];/* id=1207 off=470 type=1 RADIO_NOT_PROGRAMMED_MESSAGE_DISPLAY */
+    uint8_t vin_display_feature_enable[2];      /* id=1208 off=472 type=1 VIN_DISPLAY_FEATURE_ENABLE */
     uint8_t chargelevelpreference_feature_enable;/* id=1209 off=474 type=1 CHARGELEVELPREFERENCE_FEATURE_ENABLE */
     uint8_t enable_tx_gps_geographical_position;/* id=1210 off=475 type=1 ENABLE_TX_GPS_GEOGRAPHICAL_POSITION */
     uint8_t enable_tx_gps_elevation_heading;    /* id=1211 off=476 type=1 ENABLE_TX_GPS_ELEVATION_HEADING */
@@ -1526,13 +1526,15 @@ struct V850FakeCalSystemData {
     uint8_t drg_reroute_distance_threshold;     /* id=1215 off=480 type=1 DRG_REROUTE_DISTANCE_THRESHOLD */
     uint8_t message_mask_byte_2_bit3;           /* id=1216 off=481 type=1 MESSAGE_MASK_BYTE_2_BIT3 */
     uint8_t wait_user_login;                    /* id=1217 off=482 type=1 WAIT_USER_LOGIN */
-    uint8_t internet_apps_manager_mask_byte_1[81];/* id=1218 off=483 type=1 INTERNET_APPS_MANAGER_MASK_BYTE_1 */
+    uint8_t internet_apps_manager_mask_byte_1;  /* id=1218 off=483 type=1 INTERNET_APPS_MANAGER_MASK_BYTE_1 */
+    uint8_t internet_objectname[80];            /* id=1219 off=484 type=40 INTERNET_OBJECTNAME */
     uint8_t javascriptapi_mask_byte_0;          /* id=1220 off=564 type=1 JAVASCRIPTAPI_MASK_BYTE_0 */
     uint8_t javascriptapi_mask_byte_1;          /* id=1221 off=565 type=1 JAVASCRIPTAPI_MASK_BYTE_1 */
     uint8_t javascriptapi_mask_byte_2;          /* id=1222 off=566 type=1 JAVASCRIPTAPI_MASK_BYTE_2 */
     uint8_t javascriptapi_mask_byte_3;          /* id=1223 off=567 type=1 JAVASCRIPTAPI_MASK_BYTE_3 */
     uint8_t internet_framework_monitoring_apps; /* id=1224 off=568 type=1 INTERNET_FRAMEWORK_MONITORING_APPS */
-    uint8_t internet_framework_general_apps[81];/* id=1225 off=569 type=1 INTERNET_FRAMEWORK_GENERAL_APPS */
+    uint8_t internet_framework_general_apps;    /* id=1225 off=569 type=1 INTERNET_FRAMEWORK_GENERAL_APPS */
+    uint8_t gm_back_office_baseurl[80];         /* id=1226 off=570 type=40 GM_BACK_OFFICE_BASEURL */
     uint8_t max_icon_name_length;               /* id=1227 off=650 type=1 MAX_ICON_NAME_LENGTH */
     uint8_t max_cache_size;                     /* id=1228 off=651 type=1 MAX_CACHE_SIZE */
     uint8_t internetapplicationsychronization_periodicity;/* id=1229 off=652 type=1 INTERNETAPPLICATIONSYCHRONIZATION_PERIODICITY */
@@ -1544,7 +1546,8 @@ struct V850FakeCalSystemData {
     uint8_t max_spp_message_length;             /* id=1235 off=658 type=1 MAX_SPP_MESSAGE_LENGTH */
     uint8_t autostart_enabled;                  /* id=1236 off=659 type=1 AUTOSTART_ENABLED */
     uint8_t previously_running_apps_restart_enabled;/* id=1237 off=660 type=1 PREVIOUSLY_RUNNING_APPS_RESTART_ENABLED */
-    uint8_t default_application_font[81];       /* id=1238 off=661 type=1 DEFAULT_APPLICATION_FONT */
+    uint8_t default_application_font;           /* id=1238 off=661 type=1 DEFAULT_APPLICATION_FONT */
+    uint8_t gm_service_name[80];                /* id=1239 off=662 type=40 GM_SERVICE_NAME */
     uint8_t apps_speech_rec_timeout;            /* id=1240 off=742 type=1 APPS_SPEECH_REC_TIMEOUT */
     uint8_t apps_delete_ignitions;              /* id=1241 off=743 type=1 APPS_DELETE_IGNITIONS */
     uint8_t app_reorder_wait_time;              /* id=1242 off=744 type=1 APP_REORDER_WAIT_TIME */
@@ -1623,28 +1626,291 @@ struct V850FakeCalSystemData {
     uint8_t xm_weather_alerts;                  /* id=1315 off=817 type=1 XM_WEATHER_ALERTS */
 };
 
-/* category 5 (brand) -- 0 confirmed fields of this category's real schema entries; see reference/cal_properties.md */
+/* category 5 (brand) -- 89 fields from SS_TSI's embedded schema (ids 1316-1404); 231 bytes */
 struct V850FakeCalBrandData {
     uint8_t header[14];        /* offset 0-13, contents unconfirmed */
-    /* no confirmed fields yet -- category not decoded, see TODO above */
+    uint8_t calibrate_vehicle[2];               /* id=1316 off=14 type=1 CALIBRATE_VEHICLE */
+    uint8_t gm_vehicle_brand;                   /* id=1317 off=16 type=1 GM_VEHICLE_BRAND */
+    uint8_t gm_audiocue_select;                 /* id=1318 off=17 type=1 GM_AUDIOCUE_SELECT */
+    uint8_t timer_door_override;                /* id=1319 off=18 type=1 TIMER_DOOR_OVERRIDE */
+    uint8_t timer_ign_key_override;             /* id=1320 off=19 type=1 TIMER_IGN_KEY_OVERRIDE */
+    uint8_t rsa_source_override[4];             /* id=1321 off=20 type=1 RSA_SOURCE_OVERRIDE */
+    uint8_t brand_sw_version[4];                /* id=1322 off=24 type=1 BRAND_SW_VERSION */
+    uint8_t bt_discoverable_mode_timer;         /* id=1323 off=28 type=1 BT_DISCOVERABLE_MODE_TIMER */
+    uint8_t bt_connection_request_timer;        /* id=1324 off=29 type=1 BT_CONNECTION_REQUEST_TIMER */
+    uint8_t bt_in_band_rining;                  /* id=1325 off=30 type=1 BT_IN_BAND_RINING */
+    uint8_t default_bt_update_inbox_polling_period;/* id=1326 off=31 type=1 DEFAULT_BT_UPDATE_INBOX_POLLING_PERIOD */
+    uint8_t bluetooth_module_device_name_string[33];/* id=1327 off=32 type=33 BLUETOOTH_MODULE_DEVICE_NAME_STRING */
+    uint8_t phone_call_ended_information_timeout;/* id=1328 off=65 type=1 PHONE_CALL_ENDED_INFORMATION_TIMEOUT */
+    uint8_t enhanced_power_table[90];           /* id=1329 off=66 type=90 ENHANCED_POWER_TABLE */
+    uint8_t home_page_source_1;                 /* id=1330 off=156 type=1 HOME_PAGE_SOURCE_1 */
+    uint8_t home_page_source_2;                 /* id=1331 off=157 type=1 HOME_PAGE_SOURCE_2 */
+    uint8_t home_page_source_3;                 /* id=1332 off=158 type=1 HOME_PAGE_SOURCE_3 */
+    uint8_t home_page_source_4;                 /* id=1333 off=159 type=1 HOME_PAGE_SOURCE_4 */
+    uint8_t home_page_source_5;                 /* id=1334 off=160 type=1 HOME_PAGE_SOURCE_5 */
+    uint8_t home_page_source_6;                 /* id=1335 off=161 type=1 HOME_PAGE_SOURCE_6 */
+    uint8_t home_page_source_7;                 /* id=1336 off=162 type=1 HOME_PAGE_SOURCE_7 */
+    uint8_t home_page_source_8;                 /* id=1337 off=163 type=1 HOME_PAGE_SOURCE_8 */
+    uint8_t home_page_source_9;                 /* id=1338 off=164 type=1 HOME_PAGE_SOURCE_9 */
+    uint8_t home_page_source_10;                /* id=1339 off=165 type=1 HOME_PAGE_SOURCE_10 */
+    uint8_t home_page_source_11;                /* id=1340 off=166 type=1 HOME_PAGE_SOURCE_11 */
+    uint8_t home_page_source_12;                /* id=1341 off=167 type=1 HOME_PAGE_SOURCE_12 */
+    uint8_t home_page_source_13;                /* id=1342 off=168 type=1 HOME_PAGE_SOURCE_13 */
+    uint8_t home_page_source_14;                /* id=1343 off=169 type=1 HOME_PAGE_SOURCE_14 */
+    uint8_t home_page_source_15;                /* id=1344 off=170 type=1 HOME_PAGE_SOURCE_15 */
+    uint8_t home_page_source_16;                /* id=1345 off=171 type=1 HOME_PAGE_SOURCE_16 */
+    uint8_t home_page_source_17;                /* id=1346 off=172 type=1 HOME_PAGE_SOURCE_17 */
+    uint8_t home_page_source_18;                /* id=1347 off=173 type=1 HOME_PAGE_SOURCE_18 */
+    uint8_t home_page_source_19;                /* id=1348 off=174 type=1 HOME_PAGE_SOURCE_19 */
+    uint8_t home_page_source_20;                /* id=1349 off=175 type=1 HOME_PAGE_SOURCE_20 */
+    uint8_t home_page_source_21;                /* id=1350 off=176 type=1 HOME_PAGE_SOURCE_21 */
+    uint8_t home_page_source_22;                /* id=1351 off=177 type=1 HOME_PAGE_SOURCE_22 */
+    uint8_t home_page_source_23;                /* id=1352 off=178 type=1 HOME_PAGE_SOURCE_23 */
+    uint8_t home_page_source_24;                /* id=1353 off=179 type=1 HOME_PAGE_SOURCE_24 */
+    uint8_t home_page_source_25;                /* id=1354 off=180 type=1 HOME_PAGE_SOURCE_25 */
+    uint8_t home_page_source_26;                /* id=1355 off=181 type=1 HOME_PAGE_SOURCE_26 */
+    uint8_t home_page_source_27;                /* id=1356 off=182 type=1 HOME_PAGE_SOURCE_27 */
+    uint8_t home_page_source_28;                /* id=1357 off=183 type=1 HOME_PAGE_SOURCE_28 */
+    uint8_t home_page_source_29;                /* id=1358 off=184 type=1 HOME_PAGE_SOURCE_29 */
+    uint8_t home_page_source_30;                /* id=1359 off=185 type=1 HOME_PAGE_SOURCE_30 */
+    uint8_t home_page_source_31;                /* id=1360 off=186 type=1 HOME_PAGE_SOURCE_31 */
+    uint8_t home_page_source_32;                /* id=1361 off=187 type=1 HOME_PAGE_SOURCE_32 */
+    uint8_t home_page_source_33;                /* id=1362 off=188 type=1 HOME_PAGE_SOURCE_33 */
+    uint8_t home_page_source_34;                /* id=1363 off=189 type=1 HOME_PAGE_SOURCE_34 */
+    uint8_t home_page_source_35;                /* id=1364 off=190 type=1 HOME_PAGE_SOURCE_35 */
+    uint8_t home_page_source_36;                /* id=1365 off=191 type=1 HOME_PAGE_SOURCE_36 */
+    uint8_t home_page_source_37;                /* id=1366 off=192 type=1 HOME_PAGE_SOURCE_37 */
+    uint8_t home_page_source_38;                /* id=1367 off=193 type=1 HOME_PAGE_SOURCE_38 */
+    uint8_t home_page_source_39;                /* id=1368 off=194 type=1 HOME_PAGE_SOURCE_39 */
+    uint8_t home_page_source_40;                /* id=1369 off=195 type=1 HOME_PAGE_SOURCE_40 */
+    uint8_t home_page_source_41;                /* id=1370 off=196 type=1 HOME_PAGE_SOURCE_41 */
+    uint8_t home_page_source_42;                /* id=1371 off=197 type=1 HOME_PAGE_SOURCE_42 */
+    uint8_t home_page_source_43;                /* id=1372 off=198 type=1 HOME_PAGE_SOURCE_43 */
+    uint8_t home_page_source_44;                /* id=1373 off=199 type=1 HOME_PAGE_SOURCE_44 */
+    uint8_t home_page_source_45;                /* id=1374 off=200 type=1 HOME_PAGE_SOURCE_45 */
+    uint8_t home_page_source_46;                /* id=1375 off=201 type=1 HOME_PAGE_SOURCE_46 */
+    uint8_t home_page_source_47;                /* id=1376 off=202 type=1 HOME_PAGE_SOURCE_47 */
+    uint8_t home_page_source_48;                /* id=1377 off=203 type=1 HOME_PAGE_SOURCE_48 */
+    uint8_t home_page_source_49;                /* id=1378 off=204 type=1 HOME_PAGE_SOURCE_49 */
+    uint8_t home_page_source_50;                /* id=1379 off=205 type=1 HOME_PAGE_SOURCE_50 */
+    uint8_t home_page_source_51;                /* id=1380 off=206 type=1 HOME_PAGE_SOURCE_51 */
+    uint8_t home_page_source_52;                /* id=1381 off=207 type=1 HOME_PAGE_SOURCE_52 */
+    uint8_t home_page_source_53;                /* id=1382 off=208 type=1 HOME_PAGE_SOURCE_53 */
+    uint8_t home_page_source_54;                /* id=1383 off=209 type=1 HOME_PAGE_SOURCE_54 */
+    uint8_t home_page_source_55;                /* id=1384 off=210 type=1 HOME_PAGE_SOURCE_55 */
+    uint8_t home_page_source_56;                /* id=1385 off=211 type=1 HOME_PAGE_SOURCE_56 */
+    uint8_t home_page_source_57;                /* id=1386 off=212 type=1 HOME_PAGE_SOURCE_57 */
+    uint8_t home_page_source_58;                /* id=1387 off=213 type=1 HOME_PAGE_SOURCE_58 */
+    uint8_t home_page_source_59;                /* id=1388 off=214 type=1 HOME_PAGE_SOURCE_59 */
+    uint8_t home_page_source_60;                /* id=1389 off=215 type=1 HOME_PAGE_SOURCE_60 */
+    uint8_t home_page_source_61;                /* id=1390 off=216 type=1 HOME_PAGE_SOURCE_61 */
+    uint8_t home_page_source_62;                /* id=1391 off=217 type=1 HOME_PAGE_SOURCE_62 */
+    uint8_t home_page_source_63;                /* id=1392 off=218 type=1 HOME_PAGE_SOURCE_63 */
+    uint8_t brand_placeholder_1;                /* id=1393 off=219 type=1 BRAND_PLACEHOLDER_1 */
+    uint8_t brand_placeholder_2;                /* id=1394 off=220 type=1 BRAND_PLACEHOLDER_2 */
+    uint8_t brand_placeholder_3;                /* id=1395 off=221 type=1 BRAND_PLACEHOLDER_3 */
+    uint8_t brand_placeholder_4;                /* id=1396 off=222 type=1 BRAND_PLACEHOLDER_4 */
+    uint8_t brand_placeholder_5;                /* id=1397 off=223 type=1 BRAND_PLACEHOLDER_5 */
+    uint8_t brand_placeholder_6;                /* id=1398 off=224 type=1 BRAND_PLACEHOLDER_6 */
+    uint8_t brand_placeholder_7;                /* id=1399 off=225 type=1 BRAND_PLACEHOLDER_7 */
+    uint8_t brand_placeholder_8;                /* id=1400 off=226 type=1 BRAND_PLACEHOLDER_8 */
+    uint8_t brand_placeholder_9;                /* id=1401 off=227 type=1 BRAND_PLACEHOLDER_9 */
+    uint8_t brand_placeholder_10;               /* id=1402 off=228 type=1 BRAND_PLACEHOLDER_10 */
+    uint8_t online_manual_vehicle_model;        /* id=1403 off=229 type=1 ONLINE_MANUAL_VEHICLE_MODEL */
+    uint8_t home_page_source_64;                /* id=1404 off=230 type=1 HOME_PAGE_SOURCE_64 */
 };
 
-/* category 6 (country) -- 0 confirmed fields of this category's real schema entries; see reference/cal_properties.md */
+/* category 6 (country) -- 109 fields from SS_TSI's embedded schema (ids 1405-1513); 159 bytes */
 struct V850FakeCalCountryData {
     uint8_t header[14];        /* offset 0-13, contents unconfirmed */
-    /* no confirmed fields yet -- category not decoded, see TODO above */
+    uint8_t calibrate_country[2];               /* id=1405 off=14 type=1 CALIBRATE_COUNTRY */
+    uint8_t drive_side;                         /* id=1406 off=16 type=1 DRIVE_SIDE */
+    uint8_t clock_format;                       /* id=1407 off=17 type=1 CLOCK_FORMAT */
+    uint8_t clock_tod_display_enable;           /* id=1408 off=18 type=1 CLOCK_TOD_DISPLAY_ENABLE */
+    uint8_t clock_date_display_enable;          /* id=1409 off=19 type=1 CLOCK_DATE_DISPLAY_ENABLE */
+    uint8_t pi_code_configuration[2];           /* id=1410 off=20 type=1 PI_CODE_CONFIGURATION */
+    uint8_t rds_clock_time_max_diff;            /* id=1411 off=22 type=1 RDS_CLOCK_TIME_MAX_DIFF */
+    uint8_t automatictime_offset_user;          /* id=1412 off=23 type=1 AUTOMATICTIME_OFFSET_USER */
+    uint8_t automatictime_offset_global;        /* id=1413 off=24 type=1 AUTOMATICTIME_OFFSET_GLOBAL */
+    uint8_t automatic_time_correction;          /* id=1414 off=25 type=1 AUTOMATIC_TIME_CORRECTION */
+    uint8_t rds_delay_time;                     /* id=1415 off=26 type=1 RDS_DELAY_TIME */
+    uint8_t chauffeur_mode_enable;              /* id=1416 off=27 type=1 CHAUFFEUR_MODE_ENABLE */
+    uint8_t language_default;                   /* id=1417 off=28 type=1 LANGUAGE_DEFAULT */
+    uint8_t phone_lockout_speed_threshold;      /* id=1418 off=29 type=1 PHONE_LOCKOUT_SPEED_THRESHOLD */
+    uint8_t phone_alpha_data_entry_screen;      /* id=1419 off=30 type=1 PHONE_ALPHA_DATA_ENTRY_SCREEN */
+    uint8_t phone_button_to_alpha_data_entry_screen;/* id=1420 off=31 type=1 PHONE_BUTTON_TO_ALPHA_DATA_ENTRY_SCREEN */
+    uint8_t phone_numeric_data_entry_screen;    /* id=1421 off=32 type=1 PHONE_NUMERIC_DATA_ENTRY_SCREEN */
+    uint8_t phone_button_to_numeric_data_entry_screen;/* id=1422 off=33 type=1 PHONE_BUTTON_TO_NUMERIC_DATA_ENTRY_SCREEN */
+    uint8_t scroll_lists_from_phone;            /* id=1423 off=34 type=1 SCROLL_LISTS_FROM_PHONE */
+    uint8_t vehicle_customization_list_screens; /* id=1424 off=35 type=1 VEHICLE_CUSTOMIZATION_LIST_SCREENS */
+    uint8_t distance_units;                     /* id=1425 off=36 type=1 DISTANCE_UNITS */
+    uint8_t time_offset_minutes;                /* id=1426 off=37 type=1 TIME_OFFSET_MINUTES */
+    uint8_t time_offset_hours[2];               /* id=1427 off=38 type=1 TIME_OFFSET_HOURS */
+    uint8_t country_sw_version[4];              /* id=1428 off=40 type=1 COUNTRY_SW_VERSION */
+    uint8_t clock_date_display_format;          /* id=1429 off=44 type=1 CLOCK_DATE_DISPLAY_FORMAT */
+    uint8_t onstar_regional_branding_string[31];/* id=1430 off=45 type=31 ONSTAR_REGIONAL_BRANDING_STRING */
+    uint8_t onstar_regional_brand_hmi_select;   /* id=1431 off=76 type=1 ONSTAR_REGIONAL_BRAND_HMI_SELECT */
+    uint8_t route_preview_lockout_disable;      /* id=1432 off=77 type=1 ROUTE_PREVIEW_LOCKOUT_DISABLE */
+    uint8_t country_placeholder_1;              /* id=1433 off=78 type=1 COUNTRY_PLACEHOLDER_1 */
+    uint8_t country_placeholder_2;              /* id=1434 off=79 type=1 COUNTRY_PLACEHOLDER_2 */
+    uint8_t country_placeholder_3;              /* id=1435 off=80 type=1 COUNTRY_PLACEHOLDER_3 */
+    uint8_t country_placeholder_4;              /* id=1436 off=81 type=1 COUNTRY_PLACEHOLDER_4 */
+    uint8_t country_placeholder_5;              /* id=1437 off=82 type=1 COUNTRY_PLACEHOLDER_5 */
+    uint8_t country_placeholder_6;              /* id=1438 off=83 type=1 COUNTRY_PLACEHOLDER_6 */
+    uint8_t country_placeholder_7;              /* id=1439 off=84 type=1 COUNTRY_PLACEHOLDER_7 */
+    uint8_t country_placeholder_8;              /* id=1440 off=85 type=1 COUNTRY_PLACEHOLDER_8 */
+    uint8_t country_placeholder_9;              /* id=1441 off=86 type=1 COUNTRY_PLACEHOLDER_9 */
+    uint8_t country_placeholder_10;             /* id=1442 off=87 type=1 COUNTRY_PLACEHOLDER_10 */
+    uint8_t us_english_enabled;                 /* id=1443 off=88 type=1 US_ENGLISH_ENABLED */
+    uint8_t german_enabled;                     /* id=1444 off=89 type=1 GERMAN_ENABLED */
+    uint8_t italian_enabled;                    /* id=1445 off=90 type=1 ITALIAN_ENABLED */
+    uint8_t swedish_enabled;                    /* id=1446 off=91 type=1 SWEDISH_ENABLED */
+    uint8_t french_enabled;                     /* id=1447 off=92 type=1 FRENCH_ENABLED */
+    uint8_t spanish_enabled;                    /* id=1448 off=93 type=1 SPANISH_ENABLED */
+    uint8_t dutch_enabled;                      /* id=1449 off=94 type=1 DUTCH_ENABLED */
+    uint8_t portuguese_enabled;                 /* id=1450 off=95 type=1 PORTUGUESE_ENABLED */
+    uint8_t norwegian_enabled;                  /* id=1451 off=96 type=1 NORWEGIAN_ENABLED */
+    uint8_t finnish_enabled;                    /* id=1452 off=97 type=1 FINNISH_ENABLED */
+    uint8_t danish_enabled;                     /* id=1453 off=98 type=1 DANISH_ENABLED */
+    uint8_t arabic_enabled;                     /* id=1454 off=99 type=1 ARABIC_ENABLED */
+    uint8_t chinese_enabled;                    /* id=1455 off=100 type=1 CHINESE_ENABLED */
+    uint8_t polish_enabled;                     /* id=1456 off=101 type=1 POLISH_ENABLED */
+    uint8_t turkish_enabled;                    /* id=1457 off=102 type=1 TURKISH_ENABLED */
+    uint8_t korean_enabled;                     /* id=1458 off=103 type=1 KOREAN_ENABLED */
+    uint8_t uk_english_enabled;                 /* id=1459 off=104 type=1 UK_ENGLISH_ENABLED */
+    uint8_t russian_enabled;                    /* id=1460 off=105 type=1 RUSSIAN_ENABLED */
+    uint8_t lockout_speed_threshold;            /* id=1461 off=106 type=1 LOCKOUT_SPEED_THRESHOLD */
+    uint8_t alpha_data_entry_screen_group_1b;   /* id=1462 off=107 type=1 ALPHA_DATA_ENTRY_SCREEN_GROUP_1B */
+    uint8_t button_to_alpha_data_entry_screen_group_3;/* id=1463 off=108 type=1 BUTTON_TO_ALPHA_DATA_ENTRY_SCREEN_GROUP_3 */
+    uint8_t numeric_data_entry_screen_group_1a; /* id=1464 off=109 type=1 NUMERIC_DATA_ENTRY_SCREEN_GROUP_1A */
+    uint8_t button_to_numeric_data_entry_screen_group_2;/* id=1465 off=110 type=1 BUTTON_TO_NUMERIC_DATA_ENTRY_SCREEN_GROUP_2 */
+    uint8_t scroll_lists_am_fm_group_5;         /* id=1466 off=111 type=1 SCROLL_LISTS_AM_FM_GROUP_5 */
+    uint8_t scroll_lists_xm_cd_mp3_disc_hdd_group_6;/* id=1467 off=112 type=1 SCROLL_LISTS_XM_CD_MP3_DISC_HDD_GROUP_6 */
+    uint8_t scroll_lists_nav_search_data_group_4;/* id=1468 off=113 type=1 SCROLL_LISTS_NAV_SEARCH_DATA_GROUP_4 */
+    uint8_t button_to_audio_list_screen_group_9;/* id=1469 off=114 type=1 BUTTON_TO_AUDIO_LIST_SCREEN_GROUP_9 */
+    uint8_t button_to_nav_list_screen_group_8;  /* id=1470 off=115 type=1 BUTTON_TO_NAV_LIST_SCREEN_GROUP_8 */
+    uint8_t audio_scale_adjust_buttons_group_10;/* id=1471 off=116 type=1 AUDIO_SCALE_ADJUST_BUTTONS_GROUP_10 */
+    uint8_t scroll_lists_vr_destination_entry_group_7;/* id=1472 off=117 type=1 SCROLL_LISTS_VR_DESTINATION_ENTRY_GROUP_7 */
+    uint8_t video_image_display_out_of_park_group_11;/* id=1473 off=118 type=1 VIDEO_IMAGE_DISPLAY_OUT_OF_PARK_GROUP_11 */
+    uint8_t warning_screen_frequency;           /* id=1474 off=119 type=1 WARNING_SCREEN_FREQUENCY */
+    uint8_t maneuver_point_indication;          /* id=1475 off=120 type=1 MANEUVER_POINT_INDICATION */
+    uint8_t greek_enabled;                      /* id=1476 off=121 type=1 GREEK_ENABLED */
+    uint8_t japanese_enabled;                   /* id=1477 off=122 type=1 JAPANESE_ENABLED */
+    uint8_t traditional_chinese_enabled;        /* id=1478 off=123 type=1 TRADITIONAL_CHINESE_ENABLED */
+    uint8_t hungarian_enabled;                  /* id=1479 off=124 type=1 HUNGARIAN_ENABLED */
+    uint8_t czech_enabled;                      /* id=1480 off=125 type=1 CZECH_ENABLED */
+    uint8_t slovak_enabled;                     /* id=1481 off=126 type=1 SLOVAK_ENABLED */
+    uint8_t brazilian_portuguese_enabled;       /* id=1482 off=127 type=1 BRAZILIAN_PORTUGUESE_ENABLED */
+    uint8_t thai_enabled;                       /* id=1483 off=128 type=1 THAI_ENABLED */
+    uint8_t bulgarian_enabled;                  /* id=1484 off=129 type=1 BULGARIAN_ENABLED */
+    uint8_t romanian_enabled;                   /* id=1485 off=130 type=1 ROMANIAN_ENABLED */
+    uint8_t slovenian_enabled;                  /* id=1486 off=131 type=1 SLOVENIAN_ENABLED */
+    uint8_t croatian_enabled;                   /* id=1487 off=132 type=1 CROATIAN_ENABLED */
+    uint8_t ukrainian_enabled;                  /* id=1488 off=133 type=1 UKRAINIAN_ENABLED */
+    uint8_t na_french_enabled;                  /* id=1489 off=134 type=1 NA_FRENCH_ENABLED */
+    uint8_t na_spanish_enabled;                 /* id=1490 off=135 type=1 NA_SPANISH_ENABLED */
+    uint8_t cantonese_enabled;                  /* id=1491 off=136 type=1 CANTONESE_ENABLED */
+    uint8_t estonian_enabled;                   /* id=1492 off=137 type=1 ESTONIAN_ENABLED */
+    uint8_t au_english_enabled;                 /* id=1493 off=138 type=1 AU_ENGLISH_ENABLED */
+    uint8_t maltese_enabled;                    /* id=1494 off=139 type=1 MALTESE_ENABLED */
+    uint8_t lithuanian_enabled;                 /* id=1495 off=140 type=1 LITHUANIAN_ENABLED */
+    uint8_t latvian_enabled;                    /* id=1496 off=141 type=1 LATVIAN_ENABLED */
+    uint8_t irish_enabled;                      /* id=1497 off=142 type=1 IRISH_ENABLED */
+    uint8_t country_placeholder_11;             /* id=1498 off=143 type=1 COUNTRY_PLACEHOLDER_11 */
+    uint8_t country_placeholder_12;             /* id=1499 off=144 type=1 COUNTRY_PLACEHOLDER_12 */
+    uint8_t country_placeholder_13;             /* id=1500 off=145 type=1 COUNTRY_PLACEHOLDER_13 */
+    uint8_t country_placeholder_14;             /* id=1501 off=146 type=1 COUNTRY_PLACEHOLDER_14 */
+    uint8_t country_placeholder_15;             /* id=1502 off=147 type=1 COUNTRY_PLACEHOLDER_15 */
+    uint8_t country_placeholder_16;             /* id=1503 off=148 type=1 COUNTRY_PLACEHOLDER_16 */
+    uint8_t country_placeholder_17;             /* id=1504 off=149 type=1 COUNTRY_PLACEHOLDER_17 */
+    uint8_t country_placeholder_18;             /* id=1505 off=150 type=1 COUNTRY_PLACEHOLDER_18 */
+    uint8_t country_placeholder_19;             /* id=1506 off=151 type=1 COUNTRY_PLACEHOLDER_19 */
+    uint8_t country_placeholder_20;             /* id=1507 off=152 type=1 COUNTRY_PLACEHOLDER_20 */
+    uint8_t language_region_select;             /* id=1508 off=153 type=1 LANGUAGE_REGION_SELECT */
+    uint8_t composite_type;                     /* id=1509 off=154 type=1 COMPOSITE_TYPE */
+    uint8_t enable_low_battery_display;         /* id=1510 off=155 type=1 ENABLE_LOW_BATTERY_DISPLAY */
+    uint8_t track_name_source;                  /* id=1511 off=156 type=1 TRACK_NAME_SOURCE */
+    uint8_t no_text_mp3_info;                   /* id=1512 off=157 type=1 NO_TEXT_MP3_INFO */
+    uint8_t bmt_limiting;                       /* id=1513 off=158 type=1 BMT_LIMITING */
 };
 
-/* category 7 (button) -- 0 confirmed fields of this category's real schema entries; see reference/cal_properties.md */
+/* category 7 (button) -- 4 fields from SS_TSI's embedded schema (ids 1514-1517); 73 bytes */
 struct V850FakeCalButtonData {
     uint8_t header[14];        /* offset 0-13, contents unconfirmed */
-    /* no confirmed fields yet -- category not decoded, see TODO above */
+    uint8_t calibrate_button[2];                /* id=1514 off=14 type=1 CALIBRATE_BUTTON */
+    uint8_t infotainment_switch_settings[48];   /* id=1515 off=16 type=48 INFOTAINMENT_SWITCH_SETTINGS */
+    uint8_t infotainment_encoder_settings[8];   /* id=1516 off=64 type=6 INFOTAINMENT_ENCODER_SETTINGS */
+    uint8_t button_sw_version;                  /* id=1517 off=72 type=1 BUTTON_SW_VERSION */
 };
 
-/* category 8 (rvc) -- 0 confirmed fields of this category's real schema entries; see reference/cal_properties.md */
+/* category 8 (rvc) -- 65 fields from SS_TSI's embedded schema (ids 1518-1582); 94 bytes */
 struct V850FakeCalRvcData {
     uint8_t header[14];        /* offset 0-13, contents unconfirmed */
-    /* no confirmed fields yet -- category not decoded, see TODO above */
+    uint8_t calibrate_rvc[2];                   /* id=1518 off=14 type=1 CALIBRATE_RVC */
+    uint8_t rvs_on_hysteresis;                  /* id=1519 off=16 type=1 RVS_ON_HYSTERESIS */
+    uint8_t rvs_off_hysteresis;                 /* id=1520 off=17 type=1 RVS_OFF_HYSTERESIS */
+    uint8_t rvs_disable_hysteresis_speed;       /* id=1521 off=18 type=1 RVS_DISABLE_HYSTERESIS_SPEED */
+    uint8_t rvs_feature_avail_video;            /* id=1522 off=19 type=1 RVS_FEATURE_AVAIL_VIDEO */
+    uint8_t rvs_feature_avail_guidelines;       /* id=1523 off=20 type=1 RVS_FEATURE_AVAIL_GUIDELINES */
+    uint8_t rvs_feature_avail_upa_symbols;      /* id=1524 off=21 type=1 RVS_FEATURE_AVAIL_UPA_SYMBOLS */
+    uint8_t rvs_text_location;                  /* id=1525 off=22 type=1 RVS_TEXT_LOCATION */
+    uint8_t rvs_steering_wheel_delta;           /* id=1526 off=23 type=1 RVS_STEERING_WHEEL_DELTA */
+    uint8_t rvs_camera_rotation_x[2];           /* id=1527 off=24 type=1 RVS_CAMERA_ROTATION_X */
+    uint8_t rvs_camera_rotation_y[2];           /* id=1528 off=26 type=1 RVS_CAMERA_ROTATION_Y */
+    uint8_t rvs_camera_rotation_z[2];           /* id=1529 off=28 type=1 RVS_CAMERA_ROTATION_Z */
+    uint8_t rvs_camera_offset_x[2];             /* id=1530 off=30 type=1 RVS_CAMERA_OFFSET_X */
+    uint8_t rvs_camera_offset_y[2];             /* id=1531 off=32 type=1 RVS_CAMERA_OFFSET_Y */
+    uint8_t rvs_camera_offset_z[2];             /* id=1532 off=34 type=1 RVS_CAMERA_OFFSET_Z */
+    uint8_t rvs_camera_focal_length_u[2];       /* id=1533 off=36 type=1 RVS_CAMERA_FOCAL_LENGTH_U */
+    uint8_t rvs_camera_focal_length_v[2];       /* id=1534 off=38 type=1 RVS_CAMERA_FOCAL_LENGTH_V */
+    uint8_t rvs_camera_distort_coef_1[2];       /* id=1535 off=40 type=1 RVS_CAMERA_DISTORT_COEF_1 */
+    uint8_t rvs_camera_distort_coef_2[2];       /* id=1536 off=42 type=1 RVS_CAMERA_DISTORT_COEF_2 */
+    uint8_t rvs_camera_optical_offset_u;        /* id=1537 off=44 type=1 RVS_CAMERA_OPTICAL_OFFSET_U */
+    uint8_t rvs_camera_optical_offset_v;        /* id=1538 off=45 type=1 RVS_CAMERA_OPTICAL_OFFSET_V */
+    uint8_t rvs_camera_delta_pitch;             /* id=1539 off=46 type=1 RVS_CAMERA_DELTA_PITCH */
+    uint8_t rvs_camera_delta_roll;              /* id=1540 off=47 type=1 RVS_CAMERA_DELTA_ROLL */
+    uint8_t rvs_camera_delta_yaw;               /* id=1541 off=48 type=1 RVS_CAMERA_DELTA_YAW */
+    uint8_t rvs_ovlay_track_width;              /* id=1542 off=49 type=1 RVS_OVLAY_TRACK_WIDTH */
+    uint8_t rvs_ovlay_delta_dist_marks;         /* id=1543 off=50 type=1 RVS_OVLAY_DELTA_DIST_MARKS */
+    uint8_t rvs_ovlay_num_dist_marks;           /* id=1544 off=51 type=1 RVS_OVLAY_NUM_DIST_MARKS */
+    uint8_t rvs_steer_rear_axle_offset[2];      /* id=1545 off=52 type=1 RVS_STEER_REAR_AXLE_OFFSET */
+    uint8_t rvs_steer_inverse_front_ratio[2];   /* id=1546 off=54 type=1 RVS_STEER_INVERSE_FRONT_RATIO */
+    uint8_t rvs_steer_inverse_rear_ratio[2];    /* id=1547 off=56 type=1 RVS_STEER_INVERSE_REAR_RATIO */
+    uint8_t rvs_steer_wheelbase[2];             /* id=1548 off=58 type=1 RVS_STEER_WHEELBASE */
+    uint8_t rvs_steer_saturation_angle;         /* id=1549 off=60 type=1 RVS_STEER_SATURATION_ANGLE */
+    uint8_t rvs_upa_center_u_pixel_1;           /* id=1550 off=61 type=1 RVS_UPA_CENTER_U_PIXEL_1 */
+    uint8_t rvs_upa_center_u_pixel_2;           /* id=1551 off=62 type=1 RVS_UPA_CENTER_U_PIXEL_2 */
+    uint8_t rvs_upa_center_u_pixel_3;           /* id=1552 off=63 type=1 RVS_UPA_CENTER_U_PIXEL_3 */
+    uint8_t rvs_upa_center_u_pixel_4;           /* id=1553 off=64 type=1 RVS_UPA_CENTER_U_PIXEL_4 */
+    uint8_t rvs_upa_center_u_pixel_5;           /* id=1554 off=65 type=1 RVS_UPA_CENTER_U_PIXEL_5 */
+    uint8_t rvs_upa_center_u_pixel_6;           /* id=1555 off=66 type=1 RVS_UPA_CENTER_U_PIXEL_6 */
+    uint8_t rvs_upa_center_u_pixel_7;           /* id=1556 off=67 type=1 RVS_UPA_CENTER_U_PIXEL_7 */
+    uint8_t rvs_upa_center_u_pixel_8;           /* id=1557 off=68 type=1 RVS_UPA_CENTER_U_PIXEL_8 */
+    uint8_t rvs_upa_center_u_pixel_9;           /* id=1558 off=69 type=1 RVS_UPA_CENTER_U_PIXEL_9 */
+    uint8_t rvs_upa_center_u_pixel_10;          /* id=1559 off=70 type=1 RVS_UPA_CENTER_U_PIXEL_10 */
+    uint8_t rvs_upa_center_u_pixel_11;          /* id=1560 off=71 type=1 RVS_UPA_CENTER_U_PIXEL_11 */
+    uint8_t rvs_upa_center_u_pixel_12;          /* id=1561 off=72 type=1 RVS_UPA_CENTER_U_PIXEL_12 */
+    uint8_t rvs_upa_center_v_pixel_1;           /* id=1562 off=73 type=1 RVS_UPA_CENTER_V_PIXEL_1 */
+    uint8_t rvs_upa_center_v_pixel_2;           /* id=1563 off=74 type=1 RVS_UPA_CENTER_V_PIXEL_2 */
+    uint8_t rvs_upa_center_v_pixel_3;           /* id=1564 off=75 type=1 RVS_UPA_CENTER_V_PIXEL_3 */
+    uint8_t rvs_upa_center_v_pixel_4;           /* id=1565 off=76 type=1 RVS_UPA_CENTER_V_PIXEL_4 */
+    uint8_t rvs_upa_center_v_pixel_5;           /* id=1566 off=77 type=1 RVS_UPA_CENTER_V_PIXEL_5 */
+    uint8_t rvs_upa_center_v_pixel_6;           /* id=1567 off=78 type=1 RVS_UPA_CENTER_V_PIXEL_6 */
+    uint8_t rvs_upa_center_v_pixel_7;           /* id=1568 off=79 type=1 RVS_UPA_CENTER_V_PIXEL_7 */
+    uint8_t rvs_upa_center_v_pixel_8;           /* id=1569 off=80 type=1 RVS_UPA_CENTER_V_PIXEL_8 */
+    uint8_t rvs_upa_center_v_pixel_9;           /* id=1570 off=81 type=1 RVS_UPA_CENTER_V_PIXEL_9 */
+    uint8_t rvs_upa_center_v_pixel_10;          /* id=1571 off=82 type=1 RVS_UPA_CENTER_V_PIXEL_10 */
+    uint8_t rvs_upa_center_v_pixel_11;          /* id=1572 off=83 type=1 RVS_UPA_CENTER_V_PIXEL_11 */
+    uint8_t rvs_upa_center_v_pixel_12;          /* id=1573 off=84 type=1 RVS_UPA_CENTER_V_PIXEL_12 */
+    uint8_t k_upa_type;                         /* id=1574 off=85 type=1 K_UPA_TYPE */
+    uint8_t rvs_base_image_resolution;          /* id=1575 off=86 type=1 RVS_BASE_IMAGE_RESOLUTION */
+    uint8_t rvs_display_image_size;             /* id=1576 off=87 type=1 RVS_DISPLAY_IMAGE_SIZE */
+    uint8_t rvs_camera_disp_border_width;       /* id=1577 off=88 type=1 RVS_CAMERA_DISP_BORDER_WIDTH */
+    uint8_t rvs_rcta_center_u_pixel_1;          /* id=1578 off=89 type=1 RVS_RCTA_CENTER_U_PIXEL_1 */
+    uint8_t rvs_rcta_center_v_pixel_1;          /* id=1579 off=90 type=1 RVS_RCTA_CENTER_V_PIXEL_1 */
+    uint8_t rvs_rcta_center_u_pixel_2;          /* id=1580 off=91 type=1 RVS_RCTA_CENTER_U_PIXEL_2 */
+    uint8_t rvs_rcta_center_v_pixel_2;          /* id=1581 off=92 type=1 RVS_RCTA_CENTER_V_PIXEL_2 */
+    uint8_t rvc_option_disable;                 /* id=1582 off=93 type=1 RVC_OPTION_DISABLE */
 };
 
 /*
@@ -1670,23 +1936,35 @@ static const struct V850FakeCalLightingData v850fake_cal_lighting_data = {
     .calibrate_lighting = {1, 0},
 };
 
-/* Layout check against SS_TSI's schema table (see the struct's comments):
- * last field XM_WEATHER_ALERTS is id=1315 off=817 -> 818 bytes total. */
-QEMU_BUILD_BUG_ON(offsetof(struct V850FakeCalSystemData, rotary_touch_hmi) != 350);
-QEMU_BUILD_BUG_ON(offsetof(struct V850FakeCalSystemData, xm_weather_alerts) != 817);
+/* Layout checks against SS_TSI's schema table (last field offset + size). */
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalTunerData) != 1611);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalAudioData) != 420);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalEqData) != 1073);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalLightingData) != 270);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalSystemData) != 818);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalBrandData) != 231);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalCountryData) != 159);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalButtonData) != 73);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalRvcData) != 94);
+QEMU_BUILD_BUG_ON(offsetof(struct V850FakeCalSystemData, rotary_touch_hmi) != 350);
 
 static const struct V850FakeCalSystemData v850fake_cal_system_data = {
     .calibrate_systems = {1, 0},
     .rotary_touch_hmi = 1,
 };
 
-/* brand/country/button/rvc: header only, contents fully unconfirmed
- * (see TODO above) -- zero-filled, nothing more to set yet. */
-static const struct V850FakeCalBrandData v850fake_cal_brand_data;
-static const struct V850FakeCalCountryData v850fake_cal_country_data;
-static const struct V850FakeCalButtonData v850fake_cal_button_data;
-static const struct V850FakeCalRvcData v850fake_cal_rvc_data;
+static const struct V850FakeCalBrandData v850fake_cal_brand_data = {
+    .calibrate_vehicle = {1, 0},
+};
+static const struct V850FakeCalCountryData v850fake_cal_country_data = {
+    .calibrate_country = {1, 0},
+};
+static const struct V850FakeCalButtonData v850fake_cal_button_data = {
+    .calibrate_button = {1, 0},
+};
+static const struct V850FakeCalRvcData v850fake_cal_rvc_data = {
+    .calibrate_rvc = {1, 0},
+};
 
 struct V850FakeCalCategory {
     const char *name;      /* short name, used only in this device's
