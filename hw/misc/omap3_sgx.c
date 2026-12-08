@@ -212,6 +212,8 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "target/arm/cpu.h"
+#include "system/address-spaces.h"
+#include "exec/cpu-common.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3SgxState, OMAP3_SGX)
 
@@ -236,6 +238,10 @@ struct Omap3SgxState {
  * hw/display/omap_dss.c).
  */
 #define SGX_DEBUG 0
+
+/* Chatty per-sync / per-writeback tracing, only with SGX_DEBUG. */
+#define SGX_TRACE(...) \
+    do { if (SGX_DEBUG) { fprintf(stderr, __VA_ARGS__); } } while (0)
 
 #define EUR_CR_CLKGATECTL        0x000  /* see milestone 4.5 in file comment */
 #define EUR_CR_CORE_REVISION     0x014
@@ -359,6 +365,97 @@ static uint64_t omap3_sgx_read(void *opaque, hwaddr addr, unsigned size)
         v >>= (addr & 3) << 3;
     }
     return v;
+}
+
+/*
+ * Guest-memory helpers for emulating what the (unemulated) SGX uKernel
+ * would write into host memory on job completion. current_cpu is
+ * pvrsrvd's own vCPU at the 0xac8 store, so these use its MMU context.
+ * All return 0 on success, like cpu_memory_rw_debug().
+ */
+static int sgx_rd32(uint32_t va, uint32_t *out)
+{
+    return cpu_memory_rw_debug(current_cpu, va, (uint8_t *) out, 4, false);
+}
+
+static int sgx_wr32(uint32_t va, uint32_t val)
+{
+    return cpu_memory_rw_debug(current_cpu, va, (uint8_t *) &val, 4, true);
+}
+
+/*
+ * Walk the SGX MMU: BIF_DIR_LIST_BASE0 (reg 0xc84) -> PD (1024 x 4B, one
+ * entry per 4MB) -> PT (1024 x 4B, one entry per 4KB page). Entry layout
+ * used by the DDK: bit0 valid, address in bits 31:4 (page aligned).
+ * Returns 0 and sets *pa on success.
+ */
+static int sgx_mmu_walk(Omap3SgxState *s, uint32_t devva, uint32_t *pa)
+{
+    uint32_t pd = s->regs[0xc84 / 4] & 0xfffff000, pde = 0, pte = 0;
+
+    if (!pd) {
+        return -1;
+    }
+    if (address_space_read(&address_space_memory, pd + 4 * (devva >> 22),
+                           MEMTXATTRS_UNSPECIFIED, &pde, 4) != MEMTX_OK ||
+        !(pde & 1)) {
+        return -2;
+    }
+    if (address_space_read(&address_space_memory,
+                           (pde & 0xfffff000) + 4 * ((devva >> 12) & 0x3ff),
+                           MEMTXATTRS_UNSPECIFIED, &pte, 4) != MEMTX_OK ||
+        !(pte & 1)) {
+        return -3;
+    }
+    *pa = (pte & 0xfffff000) | (devva & 0xfff);
+    return 0;
+}
+
+/* Perform one uKernel writeback: *devVA := value (via the SGX MMU). */
+static void sgx_writeback(Omap3SgxState *s, const char *what, uint32_t dv, uint32_t val)
+{
+    uint32_t pa = 0, old = 0;
+    int rc = dv ? sgx_mmu_walk(s, dv, &pa) : -9;
+
+    if (rc == 0) {
+        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, &old, 4);
+        address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, &val, 4);
+    }
+    SGX_TRACE("SGX_DEBUG:   %s writeback devVA=0x%08x value=0x%x walk rc=%d "
+              "pa=0x%08x old=0x%x\n", what, dv, val, rc, pa, old);
+}
+
+/*
+ * Mark one kernel sync info "idle": Complete := Pending for both the
+ * write and read op counters. S is the kernel sync info (S[0] = host
+ * pointer to SYNC_DATA {WriteOpsPending, WriteOpsComplete,
+ * ReadOpsPending, ReadOpsComplete}). pvrsrvd already incremented the
+ * Pending counters before the kick, so this is exactly what the real
+ * uKernel's completion writes amount to. S may be 0 (unused slot).
+ */
+static void sgx_sync_done(uint32_t S)
+{
+    uint32_t sd, wp, wc, rp, rc;
+
+    if (!S) {
+        return;
+    }
+    if (sgx_rd32(S, &sd) || !sd) {
+        fprintf(stderr, "SGX_DEBUG:   sync S=0x%08x -- cannot read S[0] "
+                "(SYNC_DATA ptr) or it is NULL\n", S);
+        return;
+    }
+    if (sgx_rd32(sd + 0, &wp) || sgx_rd32(sd + 4, &wc) ||
+        sgx_rd32(sd + 8, &rp) || sgx_rd32(sd + 0xc, &rc)) {
+        fprintf(stderr, "SGX_DEBUG:   sync S=0x%08x sd=0x%08x -- cannot "
+                "read SYNC_DATA\n", S, sd);
+        return;
+    }
+    SGX_TRACE("SGX_DEBUG:   sync S=0x%08x sd=0x%08x  W pend=%u "
+              "compl=%u  R pend=%u compl=%u  -> compl := pend\n",
+              S, sd, wp, wc, rp, rc);
+    sgx_wr32(sd + 4, wp);
+    sgx_wr32(sd + 0xc, rp);
 }
 
 static void omap3_sgx_write(void *opaque, hwaddr addr, uint64_t value,
@@ -610,12 +707,218 @@ static void omap3_sgx_write(void *opaque, hwaddr addr, uint64_t value,
 
                     if (cpu_memory_rw_debug(current_cpu, sp + 0x68,
                                             (uint8_t *) &puVar4_addr, 4, false) == 0) {
+                        /*
+                         * This command is GETMISCINFO's compat handshake:
+                         * FUN_0011779c (pvrsrvd's finalise callback, called
+                         * from INITSRV_DISCONNECT) zeroes the reply block
+                         * (FUN_001176b8 clears P+4..P+0x5b) and, once bit 0
+                         * of P[0] is set, requires the "uKernel" to have
+                         * filled in:
+                         *   P+0x0c == 0x10610  (DDK 1.6.16)
+                         *   P+0x10 == 0xf89    (build 3977)
+                         *   P+0x18 == 0
+                         *   P+0x1c == 0x6001c  (== devinfo+0x94)
+                         *   P+0x28..P+0x58 == devinfo+0x98..devinfo+0xc8
+                         *     (the struct-size table pvrsrvinit.so passed
+                         *     in; 13 words)
+                         * Otherwise it returns 0x19/0x1a, pvrsrvd's
+                         * "init server" SUCCESSFUL flag stays false, and
+                         * every normal client's first bridge message
+                         * (CONNECT_SERVICES) is rejected -- so no EGL
+                         * client can ever eglInitialize. r11 is devinfo
+                         * here (same object as the +0x7c8 host-control
+                         * lookup above).
+                         */
+                        uint32_t devinfo = env->regs[11];
+                        uint32_t w[13], opts = 0, i;
+
+                        if (cpu_memory_rw_debug(current_cpu, devinfo + 0x94,
+                                                (uint8_t *) &opts, 4, false) == 0 &&
+                            cpu_memory_rw_debug(current_cpu, devinfo + 0x98,
+                                                (uint8_t *) w, sizeof(w), false) == 0) {
+                            uint32_t v;
+
+                            v = 0x10610;
+                            cpu_memory_rw_debug(current_cpu, puVar4_addr + 0x0c,
+                                                (uint8_t *) &v, 4, true);
+                            v = 0xf89;
+                            cpu_memory_rw_debug(current_cpu, puVar4_addr + 0x10,
+                                                (uint8_t *) &v, 4, true);
+                            v = 0;
+                            cpu_memory_rw_debug(current_cpu, puVar4_addr + 0x18,
+                                                (uint8_t *) &v, 4, true);
+                            v = 0x6001c;
+                            cpu_memory_rw_debug(current_cpu, puVar4_addr + 0x1c,
+                                                (uint8_t *) &v, 4, true);
+                            for (i = 0; i < 13; i++) {
+                                cpu_memory_rw_debug(current_cpu,
+                                                    puVar4_addr + 0x28 + i * 4,
+                                                    (uint8_t *) &w[i], 4, true);
+                            }
+                            fprintf(stderr, "SGX_DEBUG: GETMISCINFO compat "
+                                    "reply filled in at 0x%08x (devinfo=0x%08x, "
+                                    "devinfo+0x94=0x%08x%s)\n",
+                                    puVar4_addr, devinfo, opts,
+                                    opts == 0x6001c ? "" : " -- UNEXPECTED, "
+                                    "expected 0x6001c");
+                        } else {
+                            fprintf(stderr, "SGX_DEBUG: GETMISCINFO compat "
+                                    "reply NOT filled in -- could not read "
+                                    "devinfo (r11=0x%08x)\n", devinfo);
+                        }
+
                         ack = 1;
                         cpu_memory_rw_debug(current_cpu, puVar4_addr,
                                             (uint8_t *) &ack, 4, true);
                         fprintf(stderr, "SGX_DEBUG: CCB job kick -- cmd_type=5, "
                                 "wrote completion flag to 0x%08x\n",
                                 puVar4_addr);
+                    }
+                } else if (cmd_type == 0) {
+                    /*
+                     * TA/3D DoKick (bridge 0x52 -> FUN_001197b0).
+                     * FUN_001192e0 saved its param_3 -- the kick struct
+                     * b -- at [sp+8] (read-only afterwards). Offsets
+                     * from b: +0x208 (only if [+0x204] != 0), +0x20c,
+                     * +0x210, count [+0x1f0] (<=4) of syncs at
+                     * +0x1f4+4i, and, if [+0x1e8] != 0, [+0x24] syncs
+                     * through the array at [+0x2c].
+                     */
+                    uint32_t b, v, n, arr, i;
+
+                    if (sgx_rd32(sp + 0x8, &b) == 0 && b) {
+                        {   /* uKernel writebacks: TA pairs b+0x30/0x38, 3D pairs b+0x34/0x1b8 */
+                            uint32_t cnt, dv, val, k;
+                            if (sgx_rd32(b + 0x30, &cnt) == 0) {
+                                cnt = cnt > 0x20 ? 0x20 : cnt;
+                                for (k = 0; k < cnt; k++) {
+                                    if (sgx_rd32(b + 0x38 + 0xc * k, &dv) == 0 &&
+                                        sgx_rd32(b + 0x3c + 0xc * k, &val) == 0) {
+                                        sgx_writeback(opaque, "TA", dv, val);
+                                    }
+                                }
+                            }
+                            if (sgx_rd32(b + 0x34, &cnt) == 0) {
+                                cnt = cnt > 0x20 ? 0x20 : cnt;
+                                for (k = 0; k < cnt; k++) {
+                                    if (sgx_rd32(b + 0x1b8 + 0xc * k, &dv) == 0 &&
+                                        sgx_rd32(b + 0x1bc + 0xc * k, &val) == 0) {
+                                        sgx_writeback(opaque, "3D", dv, val);
+                                    }
+                                }
+                            }
+                        }
+                        if (sgx_rd32(b + 0x204, &v) == 0 && v &&
+                            sgx_rd32(b + 0x208, &v) == 0) {
+                            sgx_sync_done(v);
+                        }
+                        if (sgx_rd32(b + 0x20c, &v) == 0) {
+                            sgx_sync_done(v);
+                        }
+                        if (sgx_rd32(b + 0x210, &v) == 0) {
+                            sgx_sync_done(v);
+                        }
+                        if (sgx_rd32(b + 0x1f0, &n) == 0) {
+                            n = n > 4 ? 4 : n;
+                            for (i = 0; i < n; i++) {
+                                if (sgx_rd32(b + 0x1f4 + 4 * i, &v) == 0) {
+                                    sgx_sync_done(v);
+                                }
+                            }
+                        }
+                        if (sgx_rd32(b + 0x1e8, &v) == 0 && v &&
+                            sgx_rd32(b + 0x24, &n) == 0 && n &&
+                            sgx_rd32(b + 0x2c, &arr) == 0 && arr) {
+                            n = n > 64 ? 64 : n;
+                            for (i = 0; i < n; i++) {
+                                if (sgx_rd32(arr + 4 * i, &v) == 0) {
+                                    sgx_sync_done(v);
+                                }
+                            }
+                        }
+                        fprintf(stderr, "SGX_DEBUG: CCB job kick -- cmd_type=0 "
+                                "(TA/3D), marked syncs of kick struct "
+                                "0x%08x complete\n", b);
+                    }
+                } else if (cmd_type == 1) {
+                    /*
+                     * SUBMITTRANSFER (bridge 0x5c -> FUN_00119ae4, the
+                     * pvr2d blit path). FUN_00119ae4 keeps its param_2
+                     * (b1) in r4 the whole time; FUN_001194c0 pushed it
+                     * at its own sp+0xc = kick sp+0x58+0xc = sp+0x64.
+                     * b1[3], b1[4]: write syncs; unless b1[0x11]&2:
+                     * b1[5] src syncs at b1[6+i], b1[0xb] dst syncs at
+                     * b1[0xc+i] (both counts < 6).
+                     */
+                    uint32_t b1, v, n, flags, i;
+
+                    if (sgx_rd32(sp + 0x64, &b1) == 0 && b1) {
+                        {   /* uKernel-side writeback pairs {devVA, value} of the transfer cmd */
+                            uint32_t M = 0, base = 0, off2 = 0, cn = 0, k;
+                            if (sgx_rd32(b1, &M) == 0 && M && sgx_rd32(M, &base) == 0 &&
+                                sgx_rd32(b1 + 4, &off2) == 0 &&
+                                sgx_rd32(base + off2 + 4 * 0x22, &cn) == 0 && cn >= 1 && cn <= 4) {
+                                for (k = 0; k < cn; k++) {
+                                    uint32_t dv = 0, val = 0, pa = 0, old = 0;
+                                    int rc;
+                                    sgx_rd32(base + off2 + 4 * (0x23 + 2 * k), &dv);
+                                    sgx_rd32(base + off2 + 4 * (0x24 + 2 * k), &val);
+                                    rc = dv ? sgx_mmu_walk(opaque, dv, &pa) : -9;
+                                    if (rc == 0) {
+                                        address_space_read(&address_space_memory, pa,
+                                                           MEMTXATTRS_UNSPECIFIED, &old, 4);
+                                        address_space_write(&address_space_memory, pa,
+                                                            MEMTXATTRS_UNSPECIFIED, &val, 4);
+                                    }
+                                    SGX_TRACE("SGX_DEBUG:   xfer writeback #%u devVA=0x%08x "
+                                              "value=%u walk rc=%d pa=0x%08x old=%u\n",
+                                              k, dv, val, rc, pa, old);
+                                }
+                            }
+                        }
+                        if (sgx_rd32(b1 + 0x0c, &v) == 0) {
+                            sgx_sync_done(v);
+                        }
+                        if (sgx_rd32(b1 + 0x10, &v) == 0) {
+                            sgx_sync_done(v);
+                        }
+                        if (sgx_rd32(b1 + 0x44, &flags) == 0 &&
+                            !(flags & 2)) {
+                            if (sgx_rd32(b1 + 0x14, &n) == 0) {
+                                n = n > 5 ? 5 : n;
+                                for (i = 0; i < n; i++) {
+                                    if (sgx_rd32(b1 + 0x18 + 4 * i, &v) == 0) {
+                                        sgx_sync_done(v);
+                                    }
+                                }
+                            }
+                            if (sgx_rd32(b1 + 0x2c, &n) == 0) {
+                                n = n > 5 ? 5 : n;
+                                for (i = 0; i < n; i++) {
+                                    if (sgx_rd32(b1 + 0x30 + 4 * i, &v) == 0) {
+                                        sgx_sync_done(v);
+                                    }
+                                }
+                            }
+                        }
+                        fprintf(stderr, "SGX_DEBUG: CCB job kick -- cmd_type=1 "
+                                "(transfer), marked syncs of kick struct "
+                                "0x%08x complete\n", b1);
+                    }
+                } else if (cmd_type == 6) {
+                    /*
+                     * Internal priority-bump kick: the driver waits
+                     * (result ignored, ~1 s of virtual time otherwise)
+                     * for bit 0 of hostctl[3] (H+0xc), H = *(devinfo+
+                     * 0x7cc). Ack it.
+                     */
+                    uint32_t H, f;
+
+                    if (sgx_rd32(env->regs[11] + 0x7cc, &H) == 0 && H &&
+                        sgx_rd32(H + 0xc, &f) == 0) {
+                        sgx_wr32(H + 0xc, f | 1);
+                        fprintf(stderr, "SGX_DEBUG: CCB job kick -- "
+                                "cmd_type=6, acked H+0xc\n");
                     }
                 } else {
                     fprintf(stderr, "SGX_DEBUG: CCB job kick -- cmd_type=%u "
@@ -637,12 +940,34 @@ static void omap3_sgx_write(void *opaque, hwaddr addr, uint64_t value,
                  * file comment), so there is no "cause" register for a
                  * held-high line to wait on being cleared.
                  */
+                /*
+                 * TA (0) / 3D (1) kicks: raise the SW_EVENT bit (0x4000)
+                 * the way the real uKernel does when a job finishes, so
+                 * pvrsrvd's ISR (FUN_00118344: status[0x12c] &
+                 * enable[0x130] & 0x4000, then HOST_CLEAR[0x134] <-
+                 * 0x80004000) sees a real cause, clears it, and runs the
+                 * MISR (which wakes clients blocked in
+                 * PVRSRV_BRIDGE_EVENT_OBJECT_WAIT, e.g. HMI). Note the
+                 * register naming in the header comment above is swapped
+                 * relative to this: 0x12c is EVENT_STATUS and 0x130 is
+                 * EVENT_HOST_ENABLE (the driver writes 0x4000 into 0x130
+                 * at init and reads it back). Other command types are
+                 * deliberately left alone for now.
+                 */
+                if (cmd_type == 0 || cmd_type == 1) {
+                    s->regs[EUR_CR_EVENT_ACTIVE_MASK / 4] |= 0x4000;
+                }
                 qemu_irq_pulse(s->irq);
             } else {
                 fprintf(stderr, "SGX_DEBUG: CCB job kick -- failed to "
                         "resolve ring pointers via r5=0x%08x\n", ccb);
             }
         }
+    }
+
+    /* EVENT_HOST_CLEAR: write-1-to-clear against EVENT_STATUS (0x12c). */
+    if (aligned == EUR_CR_EVENT_HOST_CLEAR) {
+        s->regs[EUR_CR_EVENT_ACTIVE_MASK / 4] &= ~v;
     }
 
     s->regs[aligned / 4] = v;
