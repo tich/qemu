@@ -62,6 +62,21 @@ void v850fake_reply(struct V850FakeState *s, const V850FakeModule *mod,
 void v850fake_log(const V850FakeModule *mod, const V850Msg *m,
                   const char *fmt, ...) G_GNUC_PRINTF(3, 4);
 
+/*
+ * CAL module (0x11) per-category "have I already queued this
+ * category's burst" state, owned by v850fake.c (reset at device
+ * reset) but used only by v850fake_mod_cal.c -- see its GROUP
+ * handler's comment for why this exists. `category_idx` must be < 9.
+ */
+uint8_t v850fake_cal_next_chunk(struct V850FakeState *s, uint8_t category_idx);
+void v850fake_cal_set_next_chunk(struct V850FakeState *s,
+                                  uint8_t category_idx, uint8_t next_chunk);
+/* Drops any still-queued CAL GROUP chunk replies tagged `stale_echo_tag`. */
+void v850fake_cal_flush_stale(struct V850FakeState *s, uint8_t stale_echo_tag);
+/* 0xff = none serviced yet. */
+uint8_t v850fake_cal_last_category(struct V850FakeState *s);
+void v850fake_cal_set_last_category(struct V850FakeState *s, uint8_t category_idx);
+
 /* The modeled modules, one per v850fake_mod_*.c. */
 extern const V850FakeModule v850fake_mod_cal;
 extern const V850FakeModule v850fake_mod_pm;

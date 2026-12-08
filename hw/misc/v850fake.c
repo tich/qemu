@@ -218,7 +218,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(V850FakeState, V850FAKE)
 
 #define V850FAKE_FRAME_LEN 140
 
-#define V850FAKE_TXQ_LEN 8 /* queued outgoing messages */
+/* Queued outgoing messages -- must be >= the largest number of CAL
+ * chunk replies a single GROUP request can trigger in one burst
+ * (currently 14, tuner's chunk count; see v850fake_mod_cal.c's
+ * "pushes the whole outstanding window" GROUP handler, added
+ * 2026-12-07 once a real boot test showed the real SS_V850_Proxy
+ * expects exactly that -- multiple chunk replies per request, not
+ * one request per chunk -- and silently dropped the rest when this
+ * was still 8). Matches V850FAKE_CAL_ACK_WINDOW_SIZE. */
+#define V850FAKE_TXQ_LEN 16
 
 /* One queued outgoing frame: wire type (1 or 2) plus its payload. */
 struct V850FakeTxEntry {
@@ -272,6 +280,8 @@ struct V850FakeState {
     bool srdy_level;
     bool sreq_level;
     QEMUTimer *srdy_retry_timer;
+    QEMUTimer *srdy_defer_timer;   /* deferred SRDY edge, link state UP */
+    bool sreq_on_defer;            /* also pulse SREQ when that edge fires */
 
     /* Position within the current full-duplex 140-byte exchange. */
     int pos;
@@ -307,6 +317,26 @@ struct V850FakeState {
     struct V850FakeTxEntry txq[V850FAKE_TXQ_LEN];
     unsigned txq_head;
     unsigned txq_count;
+
+    /*
+     * CAL module (0x11) per-category state -- see v850fake_mod_cal.c.
+     * The real SS_V850_Proxy re-sends its GROUP request for a
+     * category (same window_start, new seq) while it's still waiting
+     * to see that category's transfer complete -- it is *not* asking
+     * for a specific next chunk each time (found by boot test,
+     * 2026-12-07: its request's window_start byte never advances past
+     * 0 for any of our categories, since window_size covers all of
+     * them in one window). The device is expected to push the whole
+     * remaining window as a burst once, not re-push it on every
+     * retry -- re-pushing on each retry overflows the tx queue and
+     * corrupts delivery for every category after it (also found by
+     * boot test, the first attempt at this fix). So: queue a
+     * category's whole burst the first time its request is seen, and
+     * ignore identical repeat requests while that burst is still
+     * draining.
+     */
+    uint8_t cal_next_chunk[9];    /* next not-yet-queued chunk index */
+    uint8_t cal_last_category;   /* 0xff = none serviced yet */
 };
 
 /* Renders exactly V850FAKE_FRAME_LEN (140) bytes as a single hex-pair
@@ -410,10 +440,31 @@ static void v850fake_finish_frame(uint8_t *frame)
  * *before* building (for real messages only) and leaving idle frames
  * to simply repeat the current value fixes both at once.
  */
+/* Virtual-time delay before the SRDY edge for a newly armed frame. */
+#define V850FAKE_SRDY_DEFER_DEFAULT_NS (2 * 1000 * 1000)
+static int64_t v850fake_srdy_defer_ns(void)
+{
+    return V850FAKE_SRDY_DEFER_DEFAULT_NS;
+}
+
+static void v850fake_srdy_defer_tick(void *opaque)
+{
+    V850FakeState *s = opaque;
+
+    if (s->sreq_on_defer) {
+        s->sreq_level = !s->sreq_level;
+        qemu_set_irq(s->sreq, s->sreq_level);
+        s->sreq_on_defer = false;
+    }
+    s->srdy_level = !s->srdy_level;
+    qemu_set_irq(s->srdy, s->srdy_level);
+}
+
 static void v850fake_arm_next_frame(V850FakeState *s)
 {
     uint16_t ack = s->last_rx_seq;
     uint16_t seq;
+    bool real_msg = s->txq_count != 0;
 
     memset(s->txbuf, 0, sizeof(s->txbuf));
     if (s->txq_count) {
@@ -437,9 +488,39 @@ static void v850fake_arm_next_frame(V850FakeState *s)
     wr_le16(s->txbuf + 2, ack);
     v850fake_finish_frame(s->txbuf);
 
-    /* P9.14 "toggles when a frame is armed" -- see file header comment. */
-    s->srdy_level = !s->srdy_level;
-    qemu_set_irq(s->srdy, s->srdy_level);
+    /*
+     * P9.14 "toggles when a frame is armed" -- see file header comment.
+     *
+     * In link state UP the edge is deferred by V850FAKE_SRDY_DEFER_NS
+     * of virtual time instead of firing from inside the last byte of
+     * the exchange that just completed. Found 2026-12-08 (CAL chunked
+     * transfer): armed here, the edge reaches the guest while its SPI
+     * code is still finishing the transfer that raised it, and the
+     * guest mostly discards it -- the next exchange then only happens
+     * on the guest's own ~330-400ms retransmit/poll timers, so at most
+     * ~2 queued frames drain per proxy retry period and any CAL
+     * category needing more than a handful of chunks never completes.
+     * A real V850 can only raise SRDY after its transfer is over.
+     */
+    if (s->link_state == V850FAKE_LINK_UP && s->srdy_defer_timer) {
+        if (real_msg) {
+            /*
+             * Slave has a queued message: also pulse SREQ. Without it the
+             * guest only polls on its own ~400ms timer, delivering ~2 CAL
+             * chunks per proxy retry period, so multi-chunk categories
+             * (tuner 14, equalization 9, system 7) never completed.
+             */
+            s->sreq_on_defer = true;
+        }
+        if (!timer_pending(s->srdy_defer_timer)) {
+            timer_mod(s->srdy_defer_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      v850fake_srdy_defer_ns());
+        }
+    } else {
+        s->srdy_level = !s->srdy_level;
+        qemu_set_irq(s->srdy, s->srdy_level);
+    }
 
     /*
      * In states DOWN/HANDSHAKE, P9.13/SREQ toggles alongside P9.14/
@@ -743,6 +824,65 @@ void v850fake_reply(struct V850FakeState *s, const V850FakeModule *mod,
     v850fake_send(s, mod, m->dst, m->src, id, data, len);
 }
 
+/* See v850fake_priv.h and v850fake_mod_cal.c's GROUP handler. */
+uint8_t v850fake_cal_next_chunk(struct V850FakeState *s, uint8_t category_idx)
+{
+    return s->cal_next_chunk[category_idx];
+}
+
+void v850fake_cal_set_next_chunk(struct V850FakeState *s,
+                                  uint8_t category_idx, uint8_t next_chunk)
+{
+    s->cal_next_chunk[category_idx] = next_chunk;
+}
+
+/*
+ * See v850fake_priv.h and v850fake_mod_cal.c's GROUP handler: drop
+ * any still-queued CAL GROUP chunk replies tagged for `stale_echo_
+ * tag` (a category the real SS_V850_Proxy has already moved past).
+ * Found by boot test (2026-12-07): a multi-chunk category's burst
+ * drains at one chunk per link tick, so a later category's request
+ * can arrive while the earlier one's chunks are still sitting in the
+ * FIFO; blindly draining them first delayed every category behind it
+ * by the time it took to push data the proxy had already given up
+ * waiting for -- compounding across the whole category list. Leaves
+ * every other queued entry (the wakeup ack, other categories' not-
+ * yet-abandoned chunks, other modules' traffic) untouched and in
+ * order.
+ */
+void v850fake_cal_flush_stale(struct V850FakeState *s, uint8_t stale_echo_tag)
+{
+    struct V850FakeTxEntry kept[V850FAKE_TXQ_LEN];
+    unsigned kept_count = 0;
+    unsigned i;
+
+    for (i = 0; i < s->txq_count; i++) {
+        struct V850FakeTxEntry *e = &s->txq[(s->txq_head + i) % V850FAKE_TXQ_LEN];
+        bool is_stale_cal_chunk = e->type == 1 && e->len >= 7 &&
+                                   e->payload[2] == 0x63 &&
+                                   e->payload[4] == 0x01 &&
+                                   e->payload[5] == stale_echo_tag;
+
+        if (!is_stale_cal_chunk) {
+            kept[kept_count++] = *e;
+        }
+    }
+
+    memcpy(s->txq, kept, kept_count * sizeof(kept[0]));
+    s->txq_head = 0;
+    s->txq_count = kept_count;
+}
+
+uint8_t v850fake_cal_last_category(struct V850FakeState *s)
+{
+    return s->cal_last_category;
+}
+
+void v850fake_cal_set_last_category(struct V850FakeState *s, uint8_t category_idx)
+{
+    s->cal_last_category = category_idx;
+}
+
 /* "v850fake: wire1 src=.. dst=.. msg=.. [module] -- <text>" */
 void v850fake_log(const V850FakeModule *mod, const V850Msg *m,
                   const char *fmt, ...)
@@ -754,8 +894,9 @@ void v850fake_log(const V850FakeModule *mod, const V850Msg *m,
     vsnprintf(text, sizeof(text), fmt, ap);
     va_end(ap);
     qemu_log_mask(LOG_UNIMP,
-                  "v850fake: wire1 src=0x%02x(%s) dst=0x%02x(%s) "
+                  "v850fake: [t=%" PRId64 "ms] wire1 src=0x%02x(%s) dst=0x%02x(%s) "
                   "msg=0x%02x [%s] -- %s\n",
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
                   m->src, v850fake_qnx_client_name(m->src),
                   m->dst, v850fake_qnx_client_name(m->dst), m->id,
                   mod->name, text);
@@ -1169,7 +1310,8 @@ uint32_t v850fake_txrx(void *opaque, uint32_t val, int bits)
          * true here since no message layer exists yet. See this
          * file's header comment and v850fake_arm_next_frame()'s.
          */
-        qemu_log_mask(LOG_UNIMP, "v850fake: RX %s\n",
+        qemu_log_mask(LOG_UNIMP, "v850fake: [t=%" PRId64 "ms] RX %s\n",
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
                       v850fake_hex140(s->rxbuf));
 
         v850fake_process_frame(s);
@@ -1199,6 +1341,8 @@ static void v850fake_reset(DeviceState *dev)
     s->bulk_rx_last_chunk = 0;
     s->txq_head = 0;
     s->txq_count = 0;
+    memset(s->cal_next_chunk, 0, sizeof(s->cal_next_chunk));
+    s->cal_last_category = 0xff;
 
     /* Arms the initial seq=1/ack=0/type=0 handshake-opener frame. */
     v850fake_arm_next_frame(s);
@@ -1222,6 +1366,8 @@ static void v850fake_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(s), &s->sreq, "sreq", 1);
     s->srdy_retry_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                         v850fake_srdy_retry_tick, s);
+    s->srdy_defer_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                        v850fake_srdy_defer_tick, s);
 }
 
 static void v850fake_instance_finalize(Object *obj)
@@ -1230,6 +1376,9 @@ static void v850fake_instance_finalize(Object *obj)
 
     if (s->srdy_retry_timer) {
         timer_free(s->srdy_retry_timer);
+    }
+    if (s->srdy_defer_timer) {
+        timer_free(s->srdy_defer_timer);
     }
 }
 
