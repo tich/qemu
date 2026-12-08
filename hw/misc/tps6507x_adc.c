@@ -69,6 +69,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(TPS6507xADCState, TPS6507X_ADC)
  * header. ~1.1V out of 2.25V full scale. */
 #define AD_IN4_HEALTHY_CODE  500
 
+/* Inside MICM's "normal" window (0x21..0x1d4) -- see tps6507x_adc_sample(). */
+#define AD_MIC_NORMAL_CODE  250
+
 struct TPS6507xADCState {
     I2CSlave parent_obj;
 
@@ -85,10 +88,16 @@ static uint16_t tps6507x_adc_sample(unsigned input_select)
     case 0x3: /* AD_IN4 -- dimming circuit feedback, see file header */
         return AD_IN4_HEALTHY_CODE;
     default:
-        /* No consumer on this board's boot path uses any other
-         * channel; report mid-scale rather than 0 so a future
-         * consumer doesn't misread an unmodeled channel as "open". */
-        return 512;
+        /*
+         * Other channels: MMP_DIAG's mic manager (MICM, FUN_001065b4)
+         * reads two of them and classifies the mic line: <=0x20 short
+         * to ground, [0x1d5,0x1f5) open, >=0x1f5 (or 2nd reading
+         * >=0x1ec) short to battery, otherwise normal. 512 (the old
+         * mid-scale default) is "short to battery" and made the guest
+         * raise DTC B2625; report a value in the normal window instead
+         * (a healthy, biased mic line).
+         */
+        return AD_MIC_NORMAL_CODE;
     }
 }
 
