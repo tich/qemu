@@ -197,6 +197,7 @@
  *   - v850fake_mod_cal.c  module 0x11 / key 0xa0 -- CAL file download
  *                         (SS_V850_Proxy)
  *   - v850fake_mod_pm.c   module 0x25 / key 0x05 -- PowerManager wakeup
+ *   - v850fake_mod_hmi.c  module 0x09 / key 0x51 -- display/HMI status pushes
  *                         handshake (SS_PowerManager)
  * Adding a module = one new file + one line in meson.build + one entry
  * in v850fake_modules[]; nothing in the link layer or the dispatcher
@@ -281,6 +282,7 @@ struct V850FakeState {
     bool sreq_level;
     QEMUTimer *srdy_retry_timer;
     QEMUTimer *srdy_defer_timer;   /* deferred SRDY edge, link state UP */
+    bool boot_marker_logged;       /* see "boot marker" log in handle */
     bool sreq_on_defer;            /* also pulse SREQ when that edge fires */
 
     /* Position within the current full-duplex 140-byte exchange. */
@@ -341,6 +343,21 @@ struct V850FakeState {
 
 /* Renders exactly V850FAKE_FRAME_LEN (140) bytes as a single hex-pair
  * string, space-separated, in a static buffer -- diagnostic use only. */
+/*
+ * Per-frame "RX"/"TX(next)" hex dumps are off by default (they swamp the
+ * console); set V850FAKE_TRACE=1 in QEMU's environment to get them back.
+ * The decoded per-message "wire1 ..." lines are always on.
+ */
+static bool v850fake_trace_frames(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = getenv("V850FAKE_TRACE") != NULL;
+    }
+    return cached;
+}
+
 static const char *v850fake_hex140(const uint8_t *buf)
 {
     static char out[V850FAKE_FRAME_LEN * 3 + 1];
@@ -915,6 +932,7 @@ static const V850FakeModule v850fake_generic = {
 static const V850FakeModule *const v850fake_modules[] = {
     &v850fake_mod_cal,
     &v850fake_mod_pm,
+    &v850fake_mod_hmi,
 };
 
 static bool v850fake_try_module(V850FakeState *s, const V850Msg *m)
@@ -1204,8 +1222,21 @@ static void v850fake_process_frame(V850FakeState *s)
         }
 
         if (seq == s->last_rx_seq) {
-            qemu_log_mask(LOG_UNIMP,
-                          "v850fake: dropping duplicate seq=%u\n", seq);
+            if (v850fake_trace_frames()) {
+                qemu_log_mask(LOG_UNIMP,
+                              "v850fake: dropping duplicate seq=%u\n", seq);
+            }
+            /*
+             * Tooling (ccrvm, boot-wait loops) treats the first duplicate at
+             * seq >= 50 as "boot is done"; keep exactly one line for that
+             * now that the per-duplicate log is off by default.
+             */
+            if (seq >= 50 && !s->boot_marker_logged) {
+                s->boot_marker_logged = true;
+                qemu_log_mask(LOG_UNIMP,
+                              "v850fake: boot marker (first duplicate at "
+                              "seq>=50, seq=%u)\n", seq);
+            }
             break;
         }
 
@@ -1310,15 +1341,19 @@ uint32_t v850fake_txrx(void *opaque, uint32_t val, int bits)
          * true here since no message layer exists yet. See this
          * file's header comment and v850fake_arm_next_frame()'s.
          */
-        qemu_log_mask(LOG_UNIMP, "v850fake: [t=%" PRId64 "ms] RX %s\n",
-                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
-                      v850fake_hex140(s->rxbuf));
+        if (v850fake_trace_frames()) {
+            qemu_log_mask(LOG_UNIMP, "v850fake: [t=%" PRId64 "ms] RX %s\n",
+                          qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+                          v850fake_hex140(s->rxbuf));
+        }
 
         v850fake_process_frame(s);
         v850fake_arm_next_frame(s);
 
-        qemu_log_mask(LOG_UNIMP, "v850fake: TX(next) %s\n",
-                      v850fake_hex140(s->txbuf));
+        if (v850fake_trace_frames()) {
+            qemu_log_mask(LOG_UNIMP, "v850fake: TX(next) %s\n",
+                          v850fake_hex140(s->txbuf));
+        }
 
         s->pos = 0;
     }

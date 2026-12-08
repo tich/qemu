@@ -2188,6 +2188,54 @@ static bool cal_on_msg(struct V850FakeState *s, const V850FakeModule *self,
 {
     uint8_t sub_op;
 
+    /*
+     * Other senders to key 0xa0 (found 2026-12-08; none waits for a reply):
+     *  - MMP_DIAG (src 0xaa; elf_0x206f8400, FUN_0010500c) sends 0xeb,
+     *    0x52 and 0x5e. Seen: 0xeb [0x10, a, b] (FUN_001052ac) and
+     *    0xeb [0x11, a] (FUN_00105228). Send failures are only logged.
+     *  - SUM (src 0x0c) sends 0x99 [1] (FUN_00111178(0xa0,0x99,1,..)); its
+     *    dispatcher also answers a V850 0x9a request with it.
+     */
+    if (m->id == 0xeb && m->data_len >= 3 && m->data[0] == 0x10) {
+        /*
+         * MMP_DIAG's mic manager (SS_Mic_Man_Module / MICM, FUN_0010945c):
+         * reads the mic line voltage through the TPS ADC, classifies it
+         * (FUN_001065b4: 1=short-to-battery, 2=short-to-ground, 3=open,
+         * 4=normal) and reports three flags, one per fault kind:
+         * data[1] = fault 1/2/3 (battery/ground/open), data[2] = 2 if that
+         * fault is present, 3 if not. A healthy line is (1,3)(2,3)(3,3).
+         * Seeing (1,2) means MICM read the mic line as shorted to battery
+         * -- the emulated TPS ADC has no real input -- and it also logs
+         * DTC B2625 "short to battery" ("sent to v850").
+         */
+        static const char *const fault[] = { "?", "short-to-battery",
+                                             "short-to-ground", "open" };
+        uint8_t f = m->data[1];
+
+        v850fake_log(self, m, "MICM mic-line diag: %s fault %s, no reply "
+                     "expected", f >= 1 && f <= 3 ? fault[f] : fault[0],
+                     m->data[2] == 2 ? "PRESENT" : m->data[2] == 3 ?
+                     "clear" : "(unknown level)");
+        return true;
+    }
+    if (m->id == 0xeb && m->data_len >= 2 && m->data[0] == 0x0f) {
+        /* SS_TSI FUN_00102fc4: classification (1..4) of a P17 0xa0 reading */
+        v850fake_log(self, m, "TSI P17 sensor class %u (from a P17 0xa0 "
+                     "reading), no reply expected", m->data[1]);
+        return true;
+    }
+    if (m->id == 0xeb || m->id == 0x52 || m->id == 0x5e) {
+        v850fake_log(self, m, "diag command 0x%02x, data %02x %02x %02x "
+                     "(sender MMP_DIAG/TSI; meaning not decoded), no reply "
+                     "expected", m->id, m->data[0], m->data[1], m->data[2]);
+        return true;
+    }
+    if (m->id == 0x99) {
+        v850fake_log(self, m, "SUM notify (data[0]=%u), no reply expected",
+                     m->data[0]);
+        return true;
+    }
+
     if (m->id != V850FAKE_CAL_OPCID || m->p3 < 1) {
         return false;
     }

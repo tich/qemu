@@ -178,6 +178,7 @@ system_ss.add(when: 'CONFIG_CCR', if_true: files(
   'v850fake.c',
   'v850fake_mod_cal.c',
   'v850fake_mod_pm.c',
+  'v850fake_mod_hmi.c',
   'twl4030.c',
   'tps6507x_adc.c',
   'tvp5150.c',

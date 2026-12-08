@@ -38,6 +38,8 @@ enum {
     V850FAKE_PM_WAKEUP_OPCID = 0xa1,   /* PowerManager -> V850 request;
                                         * data[0] = wakeup level 1/2/3 */
     V850FAKE_PM_OPC_WAKEUP = 0x37,     /* IPC_OPC_WAKEUP, V850 -> PM */
+    V850FAKE_PM_OPC_SYSMGR_CURRENT_ERROR = 0x30, /* SysMgr -> V850 */
+    V850FAKE_PM_OPC_SYSMGR_ERROR_REPORT = 0x3a,  /* SysMgr -> V850 */
 };
 
 /*
@@ -50,10 +52,129 @@ enum {
 #define V850FAKE_PM_WAKEUP_RESET    0   /* LastReasonForReset */
 
 
+/*
+ * SS_SysMgr module ids (u8ModuleID in sys_manager.conf, extracted from the
+ * image at QNX/GM_Volt_22222221/sys_manager.conf.extracted), used to name the
+ * module in 0x3a error reports. Ids are SysMgr's own numbering, not IPC keys.
+ */
+static const struct { uint8_t id; const char *name; } pm_sysmgr_modules[] = {
+    { 1, "io-audio" },
+    { 2, "devb-mmcsd-pasa-ccr" },
+    { 3, "devc-seromap" },
+    { 4, "devc-seromap" },
+    { 5, "devc-seromap" },
+    { 6, "devc-seromap" },
+    { 7, "slogger" },
+    { 8, "pipe" },
+    { 9, "mqueue" },
+    { 10, "i2c-omap35xx" },
+    { 11, "i2c-omap35xx" },
+    { 12, "io-usb" },
+    { 13, "io-display" },
+    { 14, "spi-master" },
+    { 15, "spi-master" },
+    { 16, "spi-master" },
+    { 17, "pvrsrvd" },
+    { 18, "io-fs-media" },
+    { 19, "io-fs-media" },
+    { 20, "io-winmgr" },
+    { 21, "random" },
+    { 22, "NS_ServiceDirectory" },
+    { 23, "NS_SharedMem" },
+    { 24, "NS_NPService" },
+    { 25, "SS_SystemManager" },
+    { 26, "SS_HeartBeat" },
+    { 27, "SS_SCM_IPC" },
+    { 28, "SS_TSI" },
+    { 29, "SS_RVC" },
+    { 30, "SS_PowerManager" },
+    { 31, "SS_StalkerSequencer" },
+    { 32, "APP_AudioCuePlayer" },
+    { 33, "MM_AnimationServiceUnified" },
+    { 34, "NAV_TimeStamp" },
+    { 35, "HMI" },
+    { 36, "HMI_AL" },
+    { 37, "APP_AudioCueMgr" },
+    { 38, "slm" },
+    { 39, "qdb" },
+    { 40, "mcd" },
+    { 41, "APP_SUM" },
+    { 42, "devb-mmcsd-pasa-ccr" },
+    { 43, "NAV_Manager" },
+    { 44, "NAV_AddressBookMgr" },
+    { 45, "NAV_XM_Traffic" },
+    { 46, "nav" },
+    { 47, "gracenote_srvr" },
+    { 48, "io-media-generic" },
+    { 49, "mme-generic" },
+    { 50, "MM_Service" },
+    { 51, "SS_XM_DataService" },
+    { 52, "SS_XM_ChannelGraphics" },
+    { 53, "SS_XM_TravelLink" },
+    { 54, "SS_J3_Diag_Module" },
+    { 55, "MM_InternetAppsDriver" },
+    { 56, "NET_BT_ResMgr" },
+    { 57, "NET_BT_Service" },
+    { 58, "NET_BT_OnstarHMIIf" },
+    { 59, "NET_AAP_Service" },
+    { 60, "ssp" },
+    { 61, "NS_PasLogCapture" },
+    { 62, "SS_V850_Proxy" },
+    { 63, "NAV_Manager_Proxy" },
+};
+
+static const char *pm_sysmgr_module_name(uint8_t id)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(pm_sysmgr_modules); i++) {
+        if (pm_sysmgr_modules[i].id == id) {
+            return pm_sysmgr_modules[i].name;
+        }
+    }
+    return "unknown module";
+}
+
 static bool pm_on_msg(struct V850FakeState *s, const V850FakeModule *self,
                       const V850Msg *m)
 {
     uint8_t level;
+
+    /*
+     * SS_SysMgr (elf_0x208ab800) -> V850 notifications on this same key.
+     * Found 2026-12-08 by hooking the shared IPC send primitive in every
+     * process: the "USBUPDT_MID" source byte (0x0c) on these frames is the
+     * IPC library's default, not the sender -- SysMgr is.
+     *   0x3a = "Error Sent to V850" (FUN_001090c4): data[] = ErrorID,
+     *          ModuleID, RequiredActionFromV850, ActionTakenBySystemManager.
+     *          Observed: (3, id, 0, 0) then (6, id, 0, 2) for SysMgr
+     *          module ids 47/53/63 = gracenote_srvr, SS_XM_TravelLink,
+     *          NAV_Manager_Proxy, which are not in this image (launch
+     *          fails), i.e. exactly what SysMgr reports.
+     *   0x30 = SetSysMgrCurrentError (FUN_0010a49c), no data.
+     * SysMgr fires both and moves on (the helpers return void), so there
+     * is nothing to answer.
+     */
+    if (m->id == V850FAKE_PM_OPC_SYSMGR_CURRENT_ERROR) {
+        v850fake_log(self, m, "SysMgr current-error notify, no reply "
+                     "expected");
+        return true;
+    }
+    if (m->id == V850FAKE_PM_OPC_SYSMGR_ERROR_REPORT && m->data_len >= 4) {
+        /*
+         * data[1] is SysMgr's module id. data[0] (ErrorID) and data[3]
+         * (ActionTaken) are numeric enums whose names are not in the
+         * binary; seen so far: error 3 / action 0, then error 6 / action 2
+         * (SysMgr's call sites also pass actions 1 and 4).
+         */
+        v850fake_log(self, m, "SysMgr error report: module %u (%s) -- "
+                     "ErrorID=%u (meaning unconfirmed) "
+                     "RequiredActionFromV850=%u ActionTakenBySysMgr=%u, "
+                     "no reply expected", m->data[1],
+                     pm_sysmgr_module_name(m->data[1]), m->data[0],
+                     m->data[2], m->data[3]);
+        return true;
+    }
 
     if (m->id != V850FAKE_PM_WAKEUP_OPCID || m->p3 < 5) {
         return false;
