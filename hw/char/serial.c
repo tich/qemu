@@ -407,6 +407,16 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
         }
         break;
     case 2:
+        /*
+         * 16750/OMAP "configuration mode B" (LCR == 0xBF): offset 2 is EFR,
+         * not FCR. QNX's OMAP UART init writes EFR here right after turning
+         * the FIFO on; treating it as FCR silently turned the FIFO back off
+         * (so the guest saw a 1-byte holding register, and a slow UART ISR
+         * dropped/stalled data such as p17fake's touch replies).
+         */
+        if (s->lcr == 0xBF) {
+            break;
+        }
         /* Did the enable/disable flag change? If so, make sure FIFOs get flushed */
         if ((val ^ s->fcr) & UART_FCR_FE) {
             val |= UART_FCR_XFR | UART_FCR_RFR;
@@ -565,8 +575,9 @@ static int serial_can_receive(SerialState *s)
              * the guest has a chance to respond, effectively overriding the ITL
              * that the guest has set.
              */
-            return (fifo8_num_used(&s->recv_fifo) <= s->recv_fifo_itl) ?
-                        s->recv_fifo_itl - fifo8_num_used(&s->recv_fifo) : 1;
+            /* A real UART FIFO takes bytes at wire speed regardless of CPU
+             * load; the interrupt trigger level still honours ITL. */
+            return fifo8_num_free(&s->recv_fifo);
         } else {
             return 0;
         }
