@@ -1925,6 +1925,7 @@ static const struct V850FakeCalTunerData v850fake_cal_tuner_data = {
 };
 
 static const struct V850FakeCalAudioData v850fake_cal_audio_data = {
+    .num_volume_steps = 40,
     .calibrate_audio = {1, 0},
 };
 
@@ -1951,13 +1952,43 @@ QEMU_BUILD_BUG_ON(offsetof(struct V850FakeCalSystemData, rotary_touch_hmi) != 35
 static const struct V850FakeCalSystemData v850fake_cal_system_data = {
     .calibrate_systems = {1, 0},
     .rotary_touch_hmi = 1,
+    /* 2013 US Chevrolet Volt feature set (values chosen from the property
+     * names; "1" = enabled).  Semantics of each were confirmed only as far
+     * as HMI_AL's Update_*_Cals consumers treat them as on/off flags. */
+    .enable_tx_time_of_day = 1,
+    .hvac_radio_display_enable = 1,
+    .phone_support = 1,
+    .oat_display_enable = 1,
+    .confirmation_beep_audio_feedback_customization_menu = 1,
+    .bluetooth_hfp = 1,
+    .chargelevelpreference_feature_enable = 1, /* Volt charge-level preference */
+    .enable_picture_viewer = 1,
+    .gracenotes_disable = 1,                   /* no Gracenote DB in the emulation */
+    .enable_tx_gps_geographical_position = 1,
+    .enable_tx_gps_elevation_heading = 1,
 };
 
 static const struct V850FakeCalBrandData v850fake_cal_brand_data = {
     .calibrate_vehicle = {1, 0},
+    .bluetooth_module_device_name_string = "Chevy Volt",
 };
 static const struct V850FakeCalCountryData v850fake_cal_country_data = {
     .calibrate_country = {1, 0},
+    /* US 2013 Volt: left-hand drive (0), 12/24h unknown, clock + date shown. */
+    .drive_side = 0,
+    .clock_tod_display_enable = 1,
+    .clock_date_display_enable = 1,
+    /* Languages: US English, North-American French and Spanish.  The
+     * HMI_AL language list is built from the *_ENABLED flags (valid
+     * values 1..3, anything else = unavailable); LANGUAGE_DEFAULT indexes
+     * its language-id table (index 0 -> language id 0, US English). */
+    .us_english_enabled = 1,
+    .na_french_enabled = 1,
+    .na_spanish_enabled = 1,
+    .language_default = 0,
+    /* .language_region_select deliberately left 0: value 1 (the likely
+     * North-America selection) makes the guest's ser1 tty wedge after the
+     * first echoed char (LOG 2026-12-08); 2 and 3 do not. Cause unknown. */
 };
 static const struct V850FakeCalButtonData v850fake_cal_button_data = {
     .calibrate_button = {1, 0},
