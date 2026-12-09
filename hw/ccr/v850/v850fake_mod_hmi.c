@@ -21,6 +21,7 @@
 #include "v850fake_priv.h"
 #include "v850fake_vocab.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 
 /*
  * Paced script of pushes: v850fake's outgoing queue holds only a few frames, so a burst
@@ -30,9 +31,12 @@
 #define HMI_SCRIPT_MAX 40
 static struct HmiScriptEntry {
     uint8_t src, dst, op, len;
+    uint32_t at_ms;             /* earliest send time after the first script entry went out */
     uint8_t data[0x68];
 } hmi_script[HMI_SCRIPT_MAX];
 static unsigned hmi_script_len, hmi_script_pos;
+static int64_t hmi_script_t0;
+static uint32_t hmi_script_next_at;   /* at_ms for the entry added next (see hmi_script_add) */
 
 static void hmi_script_add(uint8_t src, uint8_t dst, uint8_t op,
                            const void *data, uint8_t len)
@@ -47,6 +51,7 @@ static void hmi_script_add(uint8_t src, uint8_t dst, uint8_t op,
     e->dst = dst;
     e->op = op;
     e->len = len;
+    e->at_ms = hmi_script_next_at;
     if (data) {
         memcpy(e->data, data, len);
     }
@@ -55,7 +60,16 @@ static void hmi_script_add(uint8_t src, uint8_t dst, uint8_t op,
 static void hmi_on_idle(struct V850FakeState *s, const V850FakeModule *self)
 {
     if (hmi_script_pos < hmi_script_len) {
-        const struct HmiScriptEntry *e = &hmi_script[hmi_script_pos++];
+        const struct HmiScriptEntry *e = &hmi_script[hmi_script_pos];
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+        if (!hmi_script_t0) {
+            hmi_script_t0 = now;
+        }
+        if (e->at_ms && now - hmi_script_t0 < e->at_ms) {
+            return;
+        }
+        hmi_script_pos++;
 
         v850fake_send(s, self, e->src, e->dst, e->op, e->data, e->len);
     }

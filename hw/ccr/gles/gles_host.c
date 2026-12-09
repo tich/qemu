@@ -331,9 +331,12 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
         c->frames++;
         break;
     case GLH_CLEAR_COLOR:
+        GH_TRACE("client 0x%x: glClearColor %g %g %g %g\n", client, gh_f(a[0]), gh_f(a[1]),
+                 gh_f(a[2]), gh_f(a[3]));
         glClearColor(gh_f(a[0]), gh_f(a[1]), gh_f(a[2]), gh_f(a[3]));
         break;
     case GLH_CLEAR:
+        GH_TRACE("client 0x%x: glClear mask 0x%x\n", client, a[0]);
         glClear(a[0]);
         break;
     case GLH_ENABLE:
@@ -552,6 +555,22 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
         const GLint *swz;
         GLenum ifmt = gh_ifmt(a[6], a[7], &pf, &swz);
 
+        if (gh_trace > 0 && in_len >= 4 && a[3] * a[4] >= 1000) {
+            const uint8_t *p = in;
+            size_t k, ch[4] = { 0 }, mx[4] = { 0 };
+
+            for (k = 0; k + 4 <= in_len; k += 4) {
+                int j;
+
+                for (j = 0; j < 4; j++) {
+                    ch[j] += p[k + j] != 0;
+                    mx[j] = MAX(mx[j], p[k + j]);
+                }
+            }
+            GH_TRACE("client 0x%x: TEXIMG %ux%u fmt=0x%x type=0x%x nonzero R/G/B/A %zu/%zu/%zu/%zu max %zu/%zu/%zu/%zu\n",
+                     client, a[3], a[4], a[6], a[7], ch[0], ch[1], ch[2], ch[3],
+                     mx[0], mx[1], mx[2], mx[3]);
+        }
         glTexImage2D(a[0], a[1], ifmt, a[3], a[4], 0, pf, a[7],
                      in_len ? in : NULL);
         if (swz) {
@@ -628,10 +647,10 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
  * Compose the displayed frame from all clients' latest snapshots.
  *
  * ORDER POLICY (isolated here so it is easy to replace): layers are stacked
- * in order of client first-seen (first = bottom).  The bottom layer is the
- * first client that has a snapshot; its alpha is forced to 0xff.  Later
- * layers are alpha-over blended (straight alpha, snapshot RGBA) on top;
- * layers whose size differs from the bottom layer are skipped.
+ * in order of client first-seen (first = bottom), alpha-over blended
+ * (straight alpha) onto a transparent background; the real alpha is kept in
+ * the output because the DSS alpha blender mixes it with its video layers.
+ * Layers whose size differs from the first snapshot's are skipped.
  * Lock held.  Returns bytes written (0 if dst too small / no layers).
  */
 static size_t gh_compose(uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h)
@@ -654,28 +673,34 @@ static size_t gh_compose(uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h)
     if (cap < n) {
         return 0;
     }
-    for (i = 0; i < n; i += 4) {
-        dst[i + 0] = base->snap[i + 2];     /* B */
-        dst[i + 1] = base->snap[i + 1];     /* G */
-        dst[i + 2] = base->snap[i + 0];     /* R */
-        dst[i + 3] = 0xff;
-    }
+    memset(dst, 0, n);                      /* transparent black */
     for (k = 0; k < gh_clients->len; k++) {
         GhClient *c = g_ptr_array_index(gh_clients, k);
 
-        if (c == base || !c->snap || c->snap_w != base->snap_w ||
-            c->snap_h != base->snap_h) {
+        if (!c->snap || c->snap_w != base->snap_w || c->snap_h != base->snap_h) {
             continue;
         }
+        /* straight-alpha "over", keeping the accumulated alpha: the DSS blends the result
+         * with its video layers, so the real alpha must reach the scanout buffer */
         for (i = 0; i < n; i += 4) {
-            unsigned al = c->snap[i + 3], ia = 255 - al;
+            unsigned sa = c->snap[i + 3], da, oa;
 
-            if (al == 0) {
+            if (sa == 0) {
                 continue;
             }
-            dst[i + 0] = (c->snap[i + 2] * al + dst[i + 0] * ia + 127) / 255;
-            dst[i + 1] = (c->snap[i + 1] * al + dst[i + 1] * ia + 127) / 255;
-            dst[i + 2] = (c->snap[i + 0] * al + dst[i + 2] * ia + 127) / 255;
+            da = dst[i + 3];
+            if (sa == 255 || da == 0) {
+                dst[i + 0] = c->snap[i + 2];
+                dst[i + 1] = c->snap[i + 1];
+                dst[i + 2] = c->snap[i + 0];
+                dst[i + 3] = sa;
+                continue;
+            }
+            oa = sa + da * (255 - sa) / 255;
+            dst[i + 0] = (c->snap[i + 2] * sa * 255 + dst[i + 0] * da * (255 - sa)) / (oa * 255);
+            dst[i + 1] = (c->snap[i + 1] * sa * 255 + dst[i + 1] * da * (255 - sa)) / (oa * 255);
+            dst[i + 2] = (c->snap[i + 0] * sa * 255 + dst[i + 2] * da * (255 - sa)) / (oa * 255);
+            dst[i + 3] = oa;
         }
     }
     *w = base->snap_w;

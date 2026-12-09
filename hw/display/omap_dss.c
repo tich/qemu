@@ -121,6 +121,10 @@ struct OmapDssState {
     QemuConsole *con;
     int invalidate;
     bool vid_was_on;
+    /* latest host-rendered (GLES offload) frame: the HMI window, a synthetic VID1 layer */
+    uint32_t *gl_buf;
+    uint32_t gl_w, gl_h, gl_seq;
+    bool gl_valid;
 };
 
 #define DSS_SYSSTATUS           0x014
@@ -499,84 +503,621 @@ static void omap_dss_load_clut(OmapDssState *s, uint32_t *clut, int n)
  * VID1/VID2 overlay pipelines.  Register offsets (from the DSS base, like the GFX ones above):
  * BA0, POSITION (x | y << 16), SIZE ((w-1) | (h-1) << 16), ATTRIBUTES (bit0 enable,
  * bits 4:1 format), ROW_INC, PIXEL_INC.  Pipelines stack GFX < VID1 < VID2 and are drawn
- * opaque (no colour key / alpha blender / scaling / YUV yet -- a layer needing those is
- * logged once and skipped).
+ * opaque here (colour key / alpha blending live in the compositor; fetch, YUV and scaling
+ * are in omap_dss_vid_fetch() below).
  */
 static const struct { uint32_t ba0, pos, size, attr, rowinc, pixinc; } omap_dss_vid[2] = {
     { 0x4bc, 0x4c4, 0x4c8, 0x4cc, 0x4d8, 0x4dc },
     { 0x54c, 0x554, 0x558, 0x55c, 0x568, 0x56c },
 };
 
-static bool omap_dss_vid_enabled(OmapDssState *s, int i)
+
+/*
+ * Video pipeline PIXEL FETCH (TRM SPRUGR0C ch.12): omap_dss_vid_fetch() reads pipeline i's
+ * frame from guest memory and produces a tightly packed ARGB8888 buffer (A in bits 31:24,
+ * 0xff for formats without alpha) of the OUTPUT window size (DISPC_VIDn_SIZE).  Blending /
+ * z-order / colour key is NOT done here.
+ *
+ * Register offsets from the DSS base = 0x400 (DISPC) + TRM offset + (n-1)*0x90 (TRM
+ * 12.7 register map: ATTRIBUTES 0x0CC, ROW_INC 0x0D8, PIXEL_INC 0x0DC, FIR 0x0E0,
+ * PICTURE_SIZE 0x0E4, ACCU0 0x0E8, CONV_COEF0..4 0x130..0x140).
+ *
+ * - Memory layouts (12.4.2.3.1, little endian words): RGB12 / ARGB16 (A[15:12] R G B
+ *   nibbles) / RGB16 565; RGB24 unpacked (bytes B,G,R,x) and packed (B,G,R); ARGB32 word
+ *   A:R:G:B (bytes B,G,R,A); RGBA32 word R:G:B:A (bytes A,B,G,R); RGBx32 word R:G:B:x;
+ *   YUV2 word Cr0:Y1:Cb0:Y0 (bytes Y0,Cb0,Y1,Cr0 = YUYV); UYVY word Y1:Cr0:Y0:Cb0
+ *   (bytes Cb0,Y0,Cr0,Y1).  VIDENDIANNESS (big endian) is not implemented.
+ * - Colour space conversion (12.4.2.3.2, Fig. 12-75/76): R = (RY*Y + RCr*(Cr-128) +
+ *   RCb*(Cb-128)) / 256, likewise G, B, clipped to 0..255; VIDFULLRANGE=0 subtracts 16
+ *   from Y first.  Coefficients are signed 11-bit from CONV_COEF0..4 (RCR/RY, GY/RCB,
+ *   GCB/GCR, BCR/BY, BCB) when VIDCOLORCONVENABLE, otherwise the 12.6.5.4.3 values.
+ *   Missing chroma of odd pixels is the average of the two neighbouring samples (last
+ *   pixel: duplicated), as in Fig. 12-72.
+ * - Resize (12.4.2.2 / 12.5.3.3.4): VIDRESIZEENABLE bit5 = horizontal, bit6 = vertical;
+ *   source size = PICTURE_SIZE+1 on a resized axis, else SIZE+1.  Source step per output
+ *   pixel = FIR increment (1024 = 1:1, in 1/1024 pixel; if zero derived as
+ *   1024*src/dst, per eq. (5)), start phase from ACCU0.  Filtering is bilinear (not the
+ *   programmable FIR_COEF 5/3-tap polyphase filters, which are ignored).
+ * - Addressing (12.5.3.2, Table 12-49): next pixel = +BPP+(PIXEL_INC-1), next row start =
+ *   last pixel + BPP + ROW_INC - 1; PIXEL_INC/ROW_INC are signed.
+ * - Rotation (VIDROTATION, VIDROWREPEATENABLE) is logged as unimplemented, not applied.
+ */
+#define DSS_VREG(i, off)  (s->regs[(0x400 + (off) + (i) * 0x90) / 4])
+
+typedef struct OmapVidFetchCfg {
+    int format, bpp, srcw, srch;
+    hwaddr base;
+    int32_t pstep;              /* bytes between pixel starts */
+    int64_t rstride;            /* bytes between row starts */
+    int32_t coef[3][3];         /* [R,G,B][Y,Cr,Cb] */
+    bool fullrange;
+} OmapVidFetchCfg;
+
+static int32_t omap_dss_sext11(uint32_t v)
 {
-    return (s->regs[DISPC_CONTROL / 4] & 1) && (s->regs[omap_dss_vid[i].attr / 4] & 1);
+    return (int32_t)((v & 0x7ff) ^ 0x400) - 0x400;
 }
 
-/* Draw video pipeline i over the console surface.  Returns true if anything was drawn. */
-static bool omap_dss_vid_draw(OmapDssState *s, int i, DisplaySurface *surface)
+static inline uint32_t omap_dss_yuv_rgb(const OmapVidFetchCfg *c, int y, int cb, int cr)
 {
-    uint32_t attr = s->regs[omap_dss_vid[i].attr / 4];
-    uint32_t size = s->regs[omap_dss_vid[i].size / 4];
-    uint32_t pos = s->regs[omap_dss_vid[i].pos / 4];
-    uint32_t rowinc = s->regs[omap_dss_vid[i].rowinc / 4];
-    uint32_t pixinc = s->regs[omap_dss_vid[i].pixinc / 4];
-    int format = (attr >> 1) & 0xf;
-    int w = (size & 0x7ff) + 1, h = ((size >> 16) & 0x7ff) + 1;
-    int x0 = pos & 0x7ff, y0 = (pos >> 16) & 0x7ff;
-    int sw = surface_width(surface), sh = surface_height(surface);
-    int bpp, y, x;
-    hwaddr base = s->regs[omap_dss_vid[i].ba0 / 4];
-    uint32_t step;
-    uint8_t *row, *dst = surface_data(surface);
-    static uint32_t warned;
+    int32_t v[3];
+    int k;
 
-    switch (format) {
-    case 0x4: case 0x5: case 0x6: bpp = 2; break;
-    case 0x9: bpp = 3; break;
-    case 0x8: case 0xc: case 0xd: case 0xe: bpp = 4; break;
-    default:
-        if (!(warned & (1u << i))) {
-            warned |= 1u << i;
-            qemu_log_mask(LOG_UNIMP, "omap_dss: VID%d format 0x%x not composited\n",
-                          i + 1, format);
+    if (!c->fullrange) {
+        y -= 16;
+    }
+    cb -= 128;
+    cr -= 128;
+    for (k = 0; k < 3; k++) {
+        v[k] = (c->coef[k][0] * y + c->coef[k][1] * cr + c->coef[k][2] * cb) >> 8;
+        v[k] = v[k] < 0 ? 0 : v[k] > 255 ? 255 : v[k];
+    }
+    return 0xff000000u | (v[0] << 16) | (v[1] << 8) | v[2];
+}
+
+static inline uint32_t omap_dss_n4(uint32_t n)      /* 4-bit -> 8-bit */
+{
+    return (n & 0xf) * 0x11;
+}
+
+/* Convert source row y to ARGB8888 (c->srcw pixels). */
+static void omap_dss_vid_row(const OmapVidFetchCfg *c, int y, uint32_t *out)
+{
+    static uint8_t raw[2048 * 4 + 16];
+    hwaddr a = c->base + (int64_t)y * c->rstride;
+    int x, n = c->srcw;
+
+    if (c->format == 0xa || c->format == 0xb) {
+        n = (n + 1) & ~1;
+        physical_memory_read(a, raw, n * 2);
+    } else if (c->pstep == c->bpp) {
+        physical_memory_read(a, raw, n * c->bpp);
+    } else {
+        for (x = 0; x < n; x++) {
+            physical_memory_read(a + (int64_t)x * c->pstep, raw + x * c->bpp, c->bpp);
         }
+    }
+
+    if (c->format == 0xa || c->format == 0xb) {
+        int yo = c->format == 0xa ? 0 : 1;      /* byte of Y0 in the macropixel */
+        int uo = c->format == 0xa ? 1 : 0;      /* Cb0 */
+        int vo = c->format == 0xa ? 3 : 2;      /* Cr0 */
+        int w = c->srcw;
+
+        for (x = 0; x < w; x++) {
+            const uint8_t *m = raw + (x & ~1) * 2;
+            int cb, cr;
+
+            if (!(x & 1)) {
+                cb = m[uo]; cr = m[vo];
+            } else if (x + 1 < n) {
+                cb = (m[uo] + m[4 + uo] + 1) >> 1;
+                cr = (m[vo] + m[4 + vo] + 1) >> 1;
+            } else {
+                cb = m[uo]; cr = m[vo];         /* last pixel: duplicate */
+            }
+            out[x] = omap_dss_yuv_rgb(c, m[yo + (x & 1) * 2], cb, cr);
+        }
+        return;
+    }
+    for (x = 0; x < c->srcw; x++) {
+        const uint8_t *p = raw + x * c->bpp;
+        uint32_t r, g, b, al = 0xff;
+
+        switch (c->format) {
+        case 0x4: { uint32_t v = lduw_le_p(p);
+                    r = omap_dss_n4(v >> 8); g = omap_dss_n4(v >> 4); b = omap_dss_n4(v); break; }
+        case 0x5: { uint32_t v = lduw_le_p(p);
+                    al = omap_dss_n4(v >> 12);
+                    r = omap_dss_n4(v >> 8); g = omap_dss_n4(v >> 4); b = omap_dss_n4(v); break; }
+        case 0x6: { uint32_t v = lduw_le_p(p);
+                    r = (v >> 11) & 0x1f; r = (r << 3) | (r >> 2);
+                    g = (v >> 5) & 0x3f;  g = (g << 2) | (g >> 4);
+                    b = v & 0x1f;         b = (b << 3) | (b >> 2); break; }
+        case 0xc: b = p[0]; g = p[1]; r = p[2]; al = p[3]; break;       /* ARGB32 */
+        case 0xd: al = p[0]; b = p[1]; g = p[2]; r = p[3]; break;       /* RGBA32 */
+        case 0xe: b = p[1]; g = p[2]; r = p[3]; break;                  /* RGBx32 */
+        default:  b = p[0]; g = p[1]; r = p[2]; break;                  /* 0x8, 0x9 */
+        }
+        out[x] = (al << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+
+static inline uint32_t omap_dss_lerp(uint32_t a, uint32_t b, uint32_t f /* 0..256 */)
+{
+    uint32_t rb = ((a & 0x00ff00ff) * (256 - f) + (b & 0x00ff00ff) * f) >> 8;
+    uint32_t ag = (((a >> 8) & 0x00ff00ff) * (256 - f) + ((b >> 8) & 0x00ff00ff) * f) >> 8;
+
+    return (rb & 0x00ff00ff) | ((ag & 0x00ff00ff) << 8);
+}
+
+static uint32_t omap_dss_vid_warned;
+
+static void omap_dss_vid_warn(int i, int bit, const char *what)
+{
+    if (!(omap_dss_vid_warned & (1u << (bit * 2 + i)))) {
+        omap_dss_vid_warned |= 1u << (bit * 2 + i);
+        qemu_log_mask(LOG_UNIMP, "omap_dss: VID%d %s not implemented\n", i + 1, what);
+    }
+}
+
+/*
+ * Fetch pipeline i into dst (ARGB8888, caller-owned, >= 1920*1080 pixels, packed with
+ * stride *w).  Returns false if the format is unsupported / nothing to fetch.
+ */
+static bool omap_dss_vid_fetch(OmapDssState *s, int i, uint32_t *dst, int *w, int *h)
+{
+    uint32_t attr = DSS_VREG(i, 0x0cc), size = DSS_VREG(i, 0x0c8);
+    uint32_t fir = DSS_VREG(i, 0x0e0), psz = DSS_VREG(i, 0x0e4), accu = DSS_VREG(i, 0x0e8);
+    int32_t pixinc = (int16_t)DSS_VREG(i, 0x0dc), rowinc = (int32_t)DSS_VREG(i, 0x0d8);
+    OmapVidFetchCfg c = { .format = (attr >> 1) & 0xf, .fullrange = (attr >> 11) & 1 };
+    static const int16_t defc[3][3] = { { 298, 409, 0 }, { 298, -208, -100 }, { 298, 0, 517 } };
+    int ow = (size & 0x7ff) + 1, oh = ((size >> 16) & 0x7ff) + 1;
+    bool hrs = attr & 0x20, vrs = attr & 0x40;
+    int hinc = 1024, vinc = 1024;
+    int64_t hacc, vacc;
+    uint32_t *lines[2] = { NULL, NULL }, *cur;
+    int lid[2] = { -1, -1 };
+    int x, y;
+
+    switch (c.format) {
+    case 0x4: case 0x5: case 0x6: case 0xa: case 0xb: c.bpp = 2; break;
+    case 0x9: c.bpp = 3; break;
+    case 0x8: case 0xc: case 0xd: case 0xe: c.bpp = 4; break;
+    default:
+        omap_dss_vid_warn(i, 0, "pixel format");
         return false;
     }
-    if (attr & 0x60 || (pixinc && pixinc != 1)) {   /* RESIZEENABLE / non-contiguous */
-        if (!(warned & (0x10u << i))) {
-            warned |= 0x10u << i;
-            qemu_log_mask(LOG_UNIMP, "omap_dss: VID%d resize/pixinc not supported\n", i + 1);
+    if (attr & (3 << 12) || (attr & (1 << 18))) {
+        omap_dss_vid_warn(i, 1, "rotation");
+    }
+    if (attr & (1 << 17)) {
+        omap_dss_vid_warn(i, 2, "big-endian pixel data");
+    }
+    ow = MIN(ow, 1920);
+    oh = MIN(oh, 1080);
+    if (pixinc == 0) {
+        pixinc = 1;
+    }
+    if (rowinc == 0) {
+        rowinc = 1;
+    }
+    c.base = DSS_VREG(i, 0x0bc);
+    c.pstep = c.bpp + pixinc - 1;
+    c.srcw = hrs ? (psz & 0x7ff) + 1 : ow;
+    c.srch = vrs ? ((psz >> 16) & 0x7ff) + 1 : oh;
+    c.srcw = MIN(c.srcw, 2048);
+    c.srch = MIN(c.srch, 2048);
+    c.rstride = (int64_t)(c.srcw - 1) * c.pstep + c.bpp + rowinc - 1;
+    if (c.format == 0xa || c.format == 0xb) {
+        if (pixinc != 1) {
+            omap_dss_vid_warn(i, 3, "YUV PIXEL_INC != 1");
+        }
+        c.pstep = 2;
+        c.rstride = (int64_t)c.srcw * 2 + rowinc - 1;
+    }
+
+    if (hrs) {
+        hinc = (fir & 0x1fff) ? MIN(fir & 0x1fff, 4096)
+                              : MIN(1024 * c.srcw / ow, 4096);
+    }
+    if (vrs) {
+        vinc = ((fir >> 16) & 0x1fff) ? MIN((fir >> 16) & 0x1fff, 4096)
+                                      : MIN(1024 * c.srch / oh, 4096);
+    }
+    hacc = hrs ? (accu & 0x3ff) : 0;
+    vacc = vrs ? ((accu >> 16) & 0x3ff) : 0;
+
+    /* CSC coefficients: COEF0 = RCR:RY, COEF1 = GY:RCB, COEF2 = GCB:GCR, COEF3 = BCR:BY,
+     * COEF4 = BCB (TRM tables 12-235..12-243). */
+    if (attr & (1 << 9)) {
+        uint32_t k0 = DSS_VREG(i, 0x130), k1 = DSS_VREG(i, 0x134), k2 = DSS_VREG(i, 0x138),
+                 k3 = DSS_VREG(i, 0x13c), k4 = DSS_VREG(i, 0x140);
+
+        c.coef[0][0] = omap_dss_sext11(k0);       c.coef[0][1] = omap_dss_sext11(k0 >> 16);
+        c.coef[0][2] = omap_dss_sext11(k1);
+        c.coef[1][0] = omap_dss_sext11(k1 >> 16); c.coef[1][1] = omap_dss_sext11(k2);
+        c.coef[1][2] = omap_dss_sext11(k2 >> 16);
+        c.coef[2][0] = omap_dss_sext11(k3);       c.coef[2][1] = omap_dss_sext11(k3 >> 16);
+        c.coef[2][2] = omap_dss_sext11(k4);
+    } else {
+        for (y = 0; y < 3; y++) {
+            for (x = 0; x < 3; x++) {
+                c.coef[y][x] = defc[y][x];
+            }
         }
     }
-    step = w * bpp + (rowinc > 1 ? rowinc - 1 : 0);
-    row = g_malloc(w * bpp);
-    for (y = 0; y < h && y0 + y < sh; y++) {
-        uint32_t *d = (uint32_t *)(dst + (y0 + y) * surface_stride(surface)) + x0;
-        int n = MIN(w, sw - x0);
 
-        if (x0 >= sw) {
+    lines[0] = g_new(uint32_t, c.srcw);
+    lines[1] = g_new(uint32_t, c.srcw);
+    for (y = 0; y < oh; y++) {
+        int64_t vp = (((int64_t)(2 * y + 1) * vinc) >> 1) - 512 + vacc;
+        int r0, r1;
+        uint32_t fy;
+        const uint32_t *l0, *l1;
+
+        vp = MAX(vp, 0);
+        vp = MIN(vp, (int64_t)(c.srch - 1) * 1024);
+        r0 = vp >> 10;
+        r1 = MIN(r0 + 1, c.srch - 1);
+        fy = (vp & 1023) >> 2;
+        for (x = 0; x < 2; x++) {       /* parity-indexed 2-line cache */
+            int r = x ? r1 : r0;
+
+            if (lid[r & 1] != r && (x == 0 || fy)) {
+                omap_dss_vid_row(&c, r, lines[r & 1]);
+                lid[r & 1] = r;
+            }
+        }
+        l0 = lines[r0 & 1];
+        l1 = fy ? lines[r1 & 1] : l0;
+        cur = dst + (size_t)y * ow;
+        for (x = 0; x < ow; x++) {
+            int64_t hp = (((int64_t)(2 * x + 1) * hinc) >> 1) - 512 + hacc;
+            int c0, c1;
+            uint32_t fx, p0, p1;
+
+            hp = MAX(hp, 0);
+            hp = MIN(hp, (int64_t)(c.srcw - 1) * 1024);
+            c0 = hp >> 10;
+            c1 = MIN(c0 + 1, c.srcw - 1);
+            fx = (hp & 1023) >> 2;
+            p0 = fx ? omap_dss_lerp(l0[c0], l0[c1], fx) : l0[c0];
+            if (fy) {
+                p1 = fx ? omap_dss_lerp(l1[c0], l1[c1], fx) : l1[c0];
+                p0 = omap_dss_lerp(p0, p1, fy);
+            }
+            cur[x] = p0;
+        }
+    }
+    g_free(lines[0]);
+    g_free(lines[1]);
+    *w = ow;
+    *h = oh;
+    return true;
+}
+
+
+/* ==== BEGIN OVERLAY MANAGER (compositing policy) ==== */
+/*
+ * DISPC overlay manager / alpha blender -- compositing POLICY only.  Pixel fetch
+ * (format decode, YUV->RGB, scaling) is somebody else's job; this code consumes one
+ * ARGB8888 buffer per pipeline and produces the final LCD pixels.
+ *
+ * Everything below follows TRM SPRUGR0C section 12.4.2.4 "Overlay Support"
+ * (12.4.2.4.1 Priority Rule, 12.4.2.4.2 Transparency Color Keys, Figure 12-84 alpha
+ * blender), 12.5.3.5.3 "LCD Overlay", and the register descriptions of DISPC_CONFIG
+ * (Table 12-165), DISPC_DEFAULT_COLOR_m (12-167), DISPC_TRANS_COLOR_m (12-169),
+ * DISPC_GLOBAL_ALPHA (12-183).  Only the LCD output (channel 0) is modelled; a pipeline
+ * whose GFXCHANNELOUT/VIDCHANNELOUT bit selects the digital output is not on the LCD.
+ *
+ * Normal mode (DISPC_CONFIG[18] LCDALPHABLENDERENABLE = 0), 12.4.2.4.1: stacking is
+ *   background < GFX < VID1 < VID2, opaque, no blending.  Colour key
+ *   (TCKLCDENABLE bit 10, TCKLCDSELECTION bit 11, key = DISPC_TRANS_COLOR0[23:0]):
+ *   - SELECTION=1 "video source key": a VID1/VID2 pixel whose encoded colour equals the
+ *     key is not displayed; what is underneath (lower layer / background) shows.
+ *   - SELECTION=0 "graphics destination key": only where GFX overlaps a video layer,
+ *     GFX pixels that differ from the key are displayed OVER the video; GFX pixels that
+ *     equal the key let the video show.  Outside overlap the key is ignored.
+ *   (The TRM says the two keys cannot be active at once; the single SELECTION bit
+ *   makes that automatic.)
+ * Alpha mode (LCDALPHABLENDERENABLE = 1), 12.4.2.4.1 + Figure 12-84: stacking is
+ *   background < VID1 < VID2 < GFX, blended:
+ *     c = background; if VID1: c = VID1 (VID1 has no alpha, Figure 12-84)
+ *     if VID2: a = VID2pixelalpha * VID2GLOBALALPHA/255 ; c = VID2*a + c*(1-a)
+ *     if GFX : a = GFXpixelalpha  * GFXGLOBALALPHA/255  ; c = GFX *a + c*(1-a)
+ *   Pixel alpha is 0xFF for formats without alpha (12.4.2.4 text).  Only the GFX
+ *   source key exists in alpha mode (12.4.2.4.2.2): GFX pixel == key is treated as
+ *   absent.  With the key's SELECTION=1 in alpha mode the key is ignored (LOG_UNIMP).
+ *   The colour-key comparison uses only the RGB part of an ARGB pixel.
+ * Background colour: DISPC_DEFAULT_COLOR0[23:0] shows wherever no layer contributes.
+ *
+ * The AM35x DISPC has no "premultiplied alpha" control (that is OMAP4); the layer
+ * flag `premult` exists for callers whose fetch stage yields premultiplied data and
+ * defaults to false.
+ */
+enum { OMAP_DSS_L_GFX, OMAP_DSS_L_VID1, OMAP_DSS_L_VID2, OMAP_DSS_NLAYERS };
+
+/*
+ * Per-pipeline compositor input.  `argb` is a window-sized buffer of x8r8g8b8/a8r8g8b8
+ * pixels (alpha in bits 31:24, only looked at when has_alpha), row pitch `stride`
+ * in PIXELS, covering LCD rectangle (x,y,w,h).  For OMAP_DSS_L_GFX only, argb == NULL
+ * means "the GFX pixels are already in the console surface" (current GFX path through
+ * framebuffer_update_display); they are then taken as fully opaque and the GFX
+ * window is the whole surface.
+ */
+typedef struct OmapDssLayer {
+    bool enabled;       /* pipeline enabled, on the LCD channel, and buffer valid */
+    int x, y, w, h;     /* window position/size on the LCD (already scaled size) */
+    const uint32_t *argb;
+    int stride;         /* pixels */
+    bool has_alpha;     /* format carries a per-pixel alpha in bits 31:24 */
+    bool premult;       /* colour channels are premultiplied by pixel alpha */
+    int key_bits;       /* encoding for key compare: 24 (RGB24/32), 16 (RGB565),
+                           12 (RGB444); 0 = cannot compare (CLUT/YUV): key ignored */
+} OmapDssLayer;
+
+typedef struct OmapDssOverlayCfg {
+    bool alpha_mode;    /* DISPC_CONFIG[18] LCDALPHABLENDERENABLE */
+    bool key_en;        /* DISPC_CONFIG[10] TCKLCDENABLE */
+    bool key_src;       /* DISPC_CONFIG[11] TCKLCDSELECTION: 1 video source key */
+    uint32_t key;       /* DISPC_TRANS_COLOR0[23:0] */
+    uint32_t bg;        /* DISPC_DEFAULT_COLOR0[23:0] */
+    uint8_t galpha[OMAP_DSS_NLAYERS]; /* GFXGLOBALALPHA, 255, VID2GLOBALALPHA */
+} OmapDssOverlayCfg;
+
+/* Does the encoded pixel `px` (8-bit-per-channel RGB) equal the TRANS_COLOR key? */
+static bool omap_dss_key_match(uint32_t px, uint32_t key, int bits)
+{
+    switch (bits) {
+    case 24:
+        return (px & 0xffffff) == (key & 0xffffff);
+    case 16:
+        return ((((px >> 19) & 0x1f) << 11) | (((px >> 10) & 0x3f) << 5) |
+                ((px >> 3) & 0x1f)) == (key & 0xffff);
+    case 12:
+        return ((((px >> 20) & 0xf) << 8) | (((px >> 12) & 0xf) << 4) |
+                ((px >> 4) & 0xf)) == (key & 0xfff);
+    default:
+        return false;
+    }
+}
+
+/* dst*(1-a) + src*a per channel, a in 0..255; premult: src already scaled by a */
+static uint32_t omap_dss_mix(uint32_t src, uint32_t dst, unsigned a, bool premult,
+                             unsigned ga)
+{
+    uint32_t out = 0;
+    int sh;
+
+    for (sh = 0; sh < 24; sh += 8) {
+        unsigned s = (src >> sh) & 0xff, d = (dst >> sh) & 0xff, o;
+
+        if (premult) {
+            s = (s * ga + 127) / 255;           /* apply global alpha to premult src */
+            o = s + (d * (255 - a) + 127) / 255;
+            if (o > 255) {
+                o = 255;
+            }
+        } else {
+            o = (s * a + d * (255 - a) + 127) / 255;
+        }
+        out |= o << sh;
+    }
+    return out;
+}
+
+/*
+ * Final colour of one LCD pixel.  px[i] valid iff (present >> i) & 1.
+ */
+static uint32_t omap_dss_compose_px(const OmapDssOverlayCfg *c, const uint32_t px[3],
+                                    unsigned present, const OmapDssLayer *l)
+{
+    uint32_t out = c->bg & 0xffffff;
+    int i;
+
+    if (!c->alpha_mode) {
+        if (c->key_en && c->key_src) {                  /* video source key */
+            for (i = OMAP_DSS_L_VID1; i <= OMAP_DSS_L_VID2; i++) {
+                if (((present >> i) & 1) &&
+                    omap_dss_key_match(px[i], c->key, l[i].key_bits)) {
+                    present &= ~(1u << i);
+                }
+            }
+        }
+        if (c->key_en && !c->key_src && (present & 1) && (present & 6) &&
+            !omap_dss_key_match(px[0], c->key, l[0].key_bits)) {
+            return px[0] & 0xffffff;        /* destination key: GFX over the video */
+        }
+        for (i = OMAP_DSS_L_VID2; i >= OMAP_DSS_L_GFX; i--) {   /* VID2 > VID1 > GFX */
+            if ((present >> i) & 1) {
+                return px[i] & 0xffffff;
+            }
+        }
+        return out;
+    }
+
+    /* alpha mode: background < VID1 < VID2 < GFX */
+    if (c->key_en && !c->key_src && (present & 1) &&
+        omap_dss_key_match(px[0], c->key, l[0].key_bits)) {
+        present &= ~1u;                                 /* GFX source key */
+    }
+    if (present & 2) {
+        out = px[1] & 0xffffff;
+    }
+    for (i = OMAP_DSS_L_VID2; ; i = OMAP_DSS_L_GFX) {   /* VID2 first, then GFX */
+        if ((present >> i) & 1) {
+            unsigned pa = l[i].has_alpha ? px[i] >> 24 : 255;
+            unsigned ga = c->galpha[i];
+            unsigned a = (pa * ga + 127) / 255;
+
+            out = omap_dss_mix(px[i], out, a, l[i].premult && l[i].has_alpha, ga);
+        }
+        if (i == OMAP_DSS_L_GFX) {
             break;
         }
-        physical_memory_read(base + (hwaddr)y * step, row, w * bpp);
-        for (x = 0; x < n; x++) {
-            uint8_t r, g, b;
-            const uint8_t *p = row + x * bpp;
+    }
+    return out;
+}
+/* ==== END OVERLAY MANAGER CORE ==== */
 
-            switch (format) {
-            case 0x4: { uint16_t v = lduw_le_p(p);
-                        r = (v >> 4) & 0xf0; g = v & 0xf0; b = (v << 4) & 0xf0; break; }
-            case 0x5: { uint16_t v = lduw_le_p(p);          /* ARGB 4444 */
-                        r = (v >> 4) & 0xf0; g = v & 0xf0; b = (v << 4) & 0xf0; break; }
-            case 0x6: { uint16_t v = lduw_le_p(p);
-                        r = (v >> 8) & 0xf8; g = (v >> 3) & 0xfc; b = (v << 3) & 0xf8; break; }
-            case 0x9: b = p[0]; g = p[1]; r = p[2]; break;
-            case 0xd: case 0xe: r = p[3]; g = p[2]; b = p[1]; break;
-            default:  b = p[0]; g = p[1]; r = p[2]; break;      /* 0x8, 0xc */
+
+#define DISPC_CONFIG             0x444
+#define DISPC_CONFIG_TCKLCDENABLE      (1 << 10)
+#define DISPC_CONFIG_TCKLCDSELECTION   (1 << 11)
+#define DISPC_CONFIG_LCDALPHABLENDER   (1 << 18)
+#define DISPC_DEFAULT_COLOR0     0x44c
+#define DISPC_TRANS_COLOR0       0x454
+#define DISPC_GLOBAL_ALPHA       0x474
+#define DISPC_GFX_ATTR_CHANNELOUT      (1 << 8)     /* GFXCHANNELOUT: 1 = digital */
+#define DISPC_VID_ATTR_CHANNELOUT      (1 << 16)    /* VIDCHANNELOUT: 1 = digital */
+
+/* Is pipeline i (OMAP_DSS_L_*) enabled and routed to the LCD output? */
+static bool omap_dss_pipe_on_lcd(OmapDssState *s, int i)
+{
+    uint32_t attr = s->regs[(i == OMAP_DSS_L_GFX ? 0x4a0 : omap_dss_vid[i - 1].attr) / 4];
+
+    if (!(s->regs[DISPC_CONTROL / 4] & 1) || !(attr & 1)) {
+        return false;
+    }
+    return !(attr & (i == OMAP_DSS_L_GFX ? DISPC_GFX_ATTR_CHANNELOUT
+                                         : DISPC_VID_ATTR_CHANNELOUT));
+}
+
+/*
+ * True when the LCD overlay has to be composited by omap_dss_compose() at all: some
+ * video pipeline is on the LCD, or the alpha blender is on (global alpha / colour key
+ * can then modify even a lone GFX layer).  Otherwise GFX alone is already the output.
+ */
+static bool omap_dss_overlay_active(OmapDssState *s)
+{
+    return s->gl_valid ||
+           omap_dss_pipe_on_lcd(s, OMAP_DSS_L_VID1) ||
+           omap_dss_pipe_on_lcd(s, OMAP_DSS_L_VID2) ||
+           (s->regs[DISPC_CONFIG / 4] & DISPC_CONFIG_LCDALPHABLENDER);
+}
+
+/*
+ * Fill the register-derived parts of layer i: .enabled (incl. LCD routing), the
+ * window rectangle and .key_bits.  The fetch stage fills argb/stride/has_alpha/premult
+ * (and may override w/h with the post-scaling size).
+ */
+static void omap_dss_layer_from_regs(OmapDssState *s, int i, OmapDssLayer *l)
+{
+    uint32_t attr, size, pos;
+    int format;
+
+    memset(l, 0, sizeof(*l));
+    if (i == OMAP_DSS_L_GFX) {
+        attr = s->regs[DISPC_GFX_ATTRIBUTES / 4];
+        size = s->regs[DISPC_GFX_SIZE / 4];
+        pos = 0;                    /* GFX_POSITION ignored, see file header */
+    } else {
+        attr = s->regs[omap_dss_vid[i - 1].attr / 4];
+        size = s->regs[omap_dss_vid[i - 1].size / 4];
+        pos = s->regs[omap_dss_vid[i - 1].pos / 4];
+    }
+    format = (attr >> 1) & 0xf;
+    l->enabled = omap_dss_pipe_on_lcd(s, i);
+    l->w = (size & 0x7ff) + 1;
+    l->h = ((size >> 16) & 0x7ff) + 1;
+    l->x = pos & 0x7ff;
+    l->y = (pos >> 16) & 0x7ff;
+    /* TRANS_COLOR encoding per format, Table 12-169 */
+    switch (format) {
+    case 0x4: case 0x5: l->key_bits = 12; break;            /* RGB12, ARGB16-4444 */
+    case 0x6: l->key_bits = 16; break;                      /* RGB16 */
+    case 0x8: case 0x9: case 0xc: case 0xd: case 0xe: l->key_bits = 24; break;
+    default: l->key_bits = 0; break;     /* CLUT index / YUV: not comparable here */
+    }
+}
+
+/*
+ * Compose the LCD overlay into `surface` (x8r8g8b8, bits 31:24 written as 0).
+ *
+ * layers[OMAP_DSS_L_GFX] with argb == NULL means GFX is already in the surface (the
+ * framebuffer_update_display() path); it is read from there, assumed opaque, and
+ * overwritten with the composed row.  The surface must therefore hold fresh GFX
+ * pixels each time this is called (force a GFX redraw whenever
+ * omap_dss_overlay_active()).  Returns true if the surface was modified (caller must
+ * then mark the whole frame dirty); false means nothing to do.
+ *
+ * Opaque GFX frames (e.g. the host-GLES HMI frames: a8r8g8b8 with alpha forced 0xff,
+ * fetched via the GFX path so alpha is never even looked at) pass through
+ * unchanged unless a video layer, key or the alpha blender is explicitly enabled.
+ */
+static bool omap_dss_compose(OmapDssState *s, DisplaySurface *surface,
+                             const OmapDssLayer in[OMAP_DSS_NLAYERS])
+{
+    static bool warned_key, warned_sel;
+    OmapDssOverlayCfg c;
+    OmapDssLayer l[OMAP_DSS_NLAYERS];
+    uint32_t cfg = s->regs[DISPC_CONFIG / 4], ga = s->regs[DISPC_GLOBAL_ALPHA / 4];
+    int sw = surface_width(surface), sh = surface_height(surface);
+    uint32_t *grow;
+    int i, x, y;
+
+    if (!omap_dss_overlay_active(s)) {
+        return false;
+    }
+    memcpy(l, in, sizeof(l));
+    c.alpha_mode = cfg & DISPC_CONFIG_LCDALPHABLENDER;
+    c.key_en = cfg & DISPC_CONFIG_TCKLCDENABLE;
+    c.key_src = cfg & DISPC_CONFIG_TCKLCDSELECTION;
+    c.key = s->regs[DISPC_TRANS_COLOR0 / 4] & 0xffffff;
+    c.bg = s->regs[DISPC_DEFAULT_COLOR0 / 4] & 0xffffff;
+    c.galpha[OMAP_DSS_L_GFX] = ga & 0xff;
+    c.galpha[OMAP_DSS_L_VID1] = 255;
+    c.galpha[OMAP_DSS_L_VID2] = (ga >> 16) & 0xff;
+
+    if (c.key_en && c.alpha_mode && c.key_src && !warned_sel) {
+        warned_sel = true;
+        qemu_log_mask(LOG_UNIMP, "omap_dss: TCKLCDSELECTION=1 in alpha mode is not "
+                      "defined by the TRM (only GFX source key); key ignored\n");
+    }
+    if (c.key_en && !warned_key) {
+        for (i = 0; i < OMAP_DSS_NLAYERS; i++) {
+            if (l[i].enabled && l[i].key_bits == 0 &&
+                (i == OMAP_DSS_L_GFX ? !c.key_src : c.key_src)) {
+                warned_key = true;
+                qemu_log_mask(LOG_UNIMP, "omap_dss: colour key on a CLUT/YUV pipeline "
+                              "(layer %d) is not supported; key ignored there\n", i);
             }
-            d[x] = rgb_to_pixel32(r, g, b);
         }
     }
-    g_free(row);
+
+    if (!l[OMAP_DSS_L_GFX].argb) {      /* GFX lives in the surface */
+        l[OMAP_DSS_L_GFX].x = l[OMAP_DSS_L_GFX].y = 0;
+        l[OMAP_DSS_L_GFX].w = sw;
+        l[OMAP_DSS_L_GFX].h = sh;
+        l[OMAP_DSS_L_GFX].has_alpha = false;
+        l[OMAP_DSS_L_GFX].premult = false;
+        l[OMAP_DSS_L_GFX].enabled = true;   /* caller only calls with GFX enabled */
+    }
+    grow = g_new(uint32_t, sw);
+    for (y = 0; y < sh; y++) {
+        uint32_t *d = (uint32_t *)(surface_data(surface) + y * surface_stride(surface));
+
+        memcpy(grow, d, sw * sizeof(uint32_t));
+        for (x = 0; x < sw; x++) {
+            uint32_t px[OMAP_DSS_NLAYERS];
+            unsigned present = 0;
+
+            for (i = 0; i < OMAP_DSS_NLAYERS; i++) {
+                const OmapDssLayer *p = &l[i];
+
+                if (!p->enabled || x < p->x || x >= p->x + p->w ||
+                    y < p->y || y >= p->y + p->h) {
+                    continue;
+                }
+                px[i] = p->argb ? p->argb[(y - p->y) * p->stride + (x - p->x)]
+                                : grow[x];
+                present |= 1u << i;
+            }
+            d[x] = omap_dss_compose_px(&c, px, present, l);
+        }
+    }
+    g_free(grow);
     return true;
 }
 
@@ -678,19 +1219,24 @@ static bool omap_dss_gfx_update(void *opaque)
     linesize = surface_stride(surface);
 
     base = s->regs[DISPC_GFX_BA0 / 4];
-    {   /* host-rendered (GLES offload) frame -> the buffer being scanned out */
-        static uint32_t last_seq;
-        static uint8_t *frame;
+    {   /*
+         * Host-rendered (GLES offload) frame = the HMI window.  On the real unit io-winmgr puts
+         * the HMI on WFD plane 2 (DSS VID1) and the animation on plane 3 (VID2), both with source
+         * alpha (winmgr.conf); the GFX pipe is not the HMI.  The window manager can't program
+         * VID1 for the (emulated) HMI render, so the frame is kept here and composited as a
+         * synthetic VID1 layer whenever the guest has not enabled VID1 itself.
+         */
         uint32_t fw, fh;
         size_t fn;
 
-        if (!frame) {
-            frame = g_malloc(1920 * 1080 * 4);
+        if (!s->gl_buf) {
+            s->gl_buf = g_new(uint32_t, 1920 * 1080);
         }
-        fn = gles_host_take_frame(&last_seq, frame, 1920 * 1080 * 4, &fw, &fh);
-        if (fn && fw == width && fh == height) {
-            address_space_write(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED,
-                                frame, fn);
+        fn = gles_host_take_frame(&s->gl_seq, (uint8_t *)s->gl_buf, 1920 * 1080 * 4, &fw, &fh);
+        if (fn) {
+            s->gl_w = fw;
+            s->gl_h = fh;
+            s->gl_valid = true;
             s->invalidate = 1;
         }
     }
@@ -700,7 +1246,7 @@ static bool omap_dss_gfx_update(void *opaque)
     }
 
     {   /* a video pipeline turning off must restore the graphics layer underneath */
-        bool vid_on = omap_dss_vid_enabled(s, 0) || omap_dss_vid_enabled(s, 1);
+        bool vid_on = omap_dss_overlay_active(s);
 
         if (vid_on != s->vid_was_on) {
             s->invalidate = 1;
@@ -715,16 +1261,72 @@ static bool omap_dss_gfx_update(void *opaque)
                                step, linesize, 0, s->invalidate,
                                draw_line, clut, &first, &last);
 
-    {
-        bool drew = false;
+    if (omap_dss_overlay_active(s)) {
+        static uint32_t *vbuf[2];
+        OmapDssLayer layers[OMAP_DSS_NLAYERS];
         int i;
 
-        for (i = 0; i < 2; i++) {
-            if (omap_dss_vid_enabled(s, i)) {
-                drew |= omap_dss_vid_draw(s, i, surface);
-            }
+        memset(layers, 0, sizeof(layers));
+        for (i = 0; i < OMAP_DSS_NLAYERS; i++) {
+            omap_dss_layer_from_regs(s, i, &layers[i]);
         }
-        if (drew) {
+        if (((attr >> 1) & 0xf) == 0xc && width * height <= 1920 * 1080) {
+            /* ARGB32 graphics: the compositor needs the per-pixel alpha, which the
+             * console-surface draw path drops */
+            static uint32_t *gbuf;
+
+            if (!gbuf) {
+                gbuf = g_new(uint32_t, 1920 * 1080);
+            }
+            physical_memory_read(base, gbuf, (size_t)width * height * 4);
+            layers[OMAP_DSS_L_GFX].argb = gbuf;
+            layers[OMAP_DSS_L_GFX].stride = width;
+            layers[OMAP_DSS_L_GFX].x = layers[OMAP_DSS_L_GFX].y = 0;
+            layers[OMAP_DSS_L_GFX].w = width;
+            layers[OMAP_DSS_L_GFX].h = height;
+            layers[OMAP_DSS_L_GFX].has_alpha = true;
+            layers[OMAP_DSS_L_GFX].premult = false;
+            layers[OMAP_DSS_L_GFX].enabled = true;
+        }
+        for (i = 1; i < OMAP_DSS_NLAYERS; i++) {
+            OmapDssLayer *l = &layers[i];
+            int w, h, fmt;
+
+            if (i == OMAP_DSS_L_VID1 && !l->enabled && s->gl_valid) {
+                l->enabled = true;          /* synthetic HMI layer, see above */
+                l->argb = s->gl_buf;
+                l->stride = s->gl_w;
+                l->x = l->y = 0;
+                l->w = s->gl_w;
+                l->h = s->gl_h;
+                l->has_alpha = true;
+                l->premult = false;
+                l->key_bits = 0;
+                continue;
+            }
+            if (!l->enabled) {
+                continue;
+            }
+            if (i == OMAP_DSS_L_VID2 && getenv("CCR_DSS_HIDE_VID2")) {  /* debug aid */
+                l->enabled = false;
+                continue;
+            }
+            if (!vbuf[i - 1]) {
+                vbuf[i - 1] = g_new(uint32_t, 1920 * 1080);
+            }
+            if (!omap_dss_vid_fetch(s, i - 1, vbuf[i - 1], &w, &h)) {
+                l->enabled = false;
+                continue;
+            }
+            fmt = (s->regs[omap_dss_vid[i - 1].attr / 4] >> 1) & 0xf;
+            l->argb = vbuf[i - 1];
+            l->stride = w;
+            l->w = w;
+            l->h = h;
+            l->has_alpha = fmt == 0x5 || fmt == 0xc || fmt == 0xd;
+            l->premult = false;
+        }
+        if (omap_dss_compose(s, surface, layers)) {
             first = 0;
             last = height - 1;
         }
