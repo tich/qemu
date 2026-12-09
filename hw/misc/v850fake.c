@@ -287,6 +287,7 @@ struct V850FakeState {
 
     /* Position within the current full-duplex 140-byte exchange. */
     int pos;
+    bool arming;           /* inside v850fake_arm_next_frame() */
     uint8_t rxbuf[V850FAKE_FRAME_LEN];
     uint8_t txbuf[V850FAKE_FRAME_LEN]; /* always holds the next frame to send */
 
@@ -483,7 +484,15 @@ static void v850fake_arm_next_frame(V850FakeState *s)
 {
     uint16_t ack = s->last_rx_seq;
     uint16_t seq;
-    bool real_msg = s->txq_count != 0;
+    bool real_msg;
+
+    if (!s->txq_count) {
+        /* Modules may queue messages from their idle hook: pick them up now. */
+        s->arming = true;
+        v850fake_notify_idle(s);
+        s->arming = false;
+    }
+    real_msg = s->txq_count != 0;
 
     memset(s->txbuf, 0, sizeof(s->txbuf));
     if (s->txq_count) {
@@ -498,7 +507,6 @@ static void v850fake_arm_next_frame(V850FakeState *s)
         s->txq_head = (s->txq_head + 1) % V850FAKE_TXQ_LEN;
         s->txq_count--;
     } else {
-        v850fake_notify_idle(s);
         seq = s->tx_seq; /* idle/ack-only: repeat, don't consume a new one */
         wr_le16(s->txbuf + 4, 0);    /* len -- type 0 carries no payload */
         s->txbuf[8] = 0;             /* type 0: idle/ack-only */
@@ -819,6 +827,18 @@ void v850fake_send(struct V850FakeState *s, const V850FakeModule *mod,
         memcpy(payload + 4, data, len);
     }
     v850fake_txq_push(s, 1, payload, 4 + len);
+
+    /*
+     * Kick: a real V850 raises SRDY/SREQ as soon as it has data. If the link is up,
+     * no exchange is in progress and the armed frame is only an idle one, re-arm
+     * now so the queued message is on the wire for the next exchange and SRDY+SREQ
+     * are pulsed (deferred edge), instead of waiting for the guest's own poll timer.
+     * (From inside a frame handler pos != 0, so the end-of-exchange re-arm does it.)
+     */
+    if (!s->arming && s->link_state == V850FAKE_LINK_UP && s->pos == 0 &&
+        s->txbuf[8] == 0) {
+        v850fake_arm_next_frame(s);
+    }
 }
 
 /* Reply to `m`: same module, src/dst swapped. */
