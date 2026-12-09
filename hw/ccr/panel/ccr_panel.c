@@ -348,6 +348,7 @@ void hmp_ccr_panel_click(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "panel inactive (no GFX frame yet, or CCR_PANEL=0)\n");
         return;
     }
+    ccr_panel_cursor_set(x, y);     /* also moves the marker dot (handy for testing) */
     y -= top;
     if (st && !strcmp(st, "up")) {
         ccr_panel_pointer(x, y, false);
@@ -358,4 +359,25 @@ void hmp_ccr_panel_click(Monitor *mon, const QDict *qdict)
         }
     }
     monitor_printf(mon, "ok\n");
+}
+
+static int cur_x = -1, cur_y = -1;
+static bool cur_moved;
+
+void ccr_panel_cursor_set(int x, int y)
+{
+    if (x != cur_x || y != cur_y) {
+        cur_x = x;
+        cur_y = y;
+        cur_moved = true;
+    }
+}
+
+bool ccr_panel_cursor_get(int *x, int *y, bool *moved)
+{
+    *x = cur_x;
+    *y = cur_y;
+    *moved = cur_moved;
+    cur_moved = false;
+    return cur_x >= 0;
 }

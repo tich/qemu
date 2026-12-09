@@ -26,5 +26,8 @@ void ccr_panel_draw(uint8_t *dst, int stride, int width);
 bool ccr_panel_take_dirty(void);
 /* Pointer state in strip-local pixels (x, y relative to the strip's top-left). */
 void ccr_panel_pointer(int x, int y, bool down);
+/* Host pointer position in console pixels, drawn as a dot by the display (cocoa shows no cursor). */
+void ccr_panel_cursor_set(int x, int y);
+bool ccr_panel_cursor_get(int *x, int *y, bool *moved);
 
 #endif

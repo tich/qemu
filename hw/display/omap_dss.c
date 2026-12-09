@@ -1365,10 +1365,18 @@ static bool omap_dss_gfx_update_screen(void *opaque)
 static bool omap_dss_gfx_update(void *opaque)
 {
     OmapDssState *s = opaque;
-    bool inv = s->invalidate;
-    bool ret = omap_dss_gfx_update_screen(opaque);
-    DisplaySurface *surface = qemu_console_surface(s->con);
+    int cx, cy, cr = 4;
+    bool cmoved, cshow = ccr_panel_cursor_get(&cx, &cy, &cmoved);
+    bool inv, ret;
+    DisplaySurface *surface;
     int ph = ccr_panel_height(), top = s->panel_top;
+
+    if (cmoved) {
+        s->invalidate = 1;      /* repaint everything: wipes the old dot */
+    }
+    inv = s->invalidate;
+    ret = omap_dss_gfx_update_screen(opaque);
+    surface = qemu_console_surface(s->con);
 
     if (ph && top && surface_height(surface) == top + ph && surface_width(surface) >= 1) {
         bool d = ccr_panel_take_dirty();
@@ -1379,6 +1387,23 @@ static bool omap_dss_gfx_update(void *opaque)
             s->panel_surface = surface;
             qemu_console_update(s->con, 0, top, surface_width(surface), ph);
         }
+    }
+    if (cshow && surface_bits_per_pixel(surface) == 32) {
+        /* pointer marker: white dot with a dark rim (the cocoa window shows no host cursor) */
+        int w = surface_width(surface), h = surface_height(surface), x, y;
+
+        for (y = cy - cr - 1; y <= cy + cr + 1; y++) {
+            for (x = cx - cr - 1; x <= cx + cr + 1; x++) {
+                int d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+
+                if (x < 0 || y < 0 || x >= w || y >= h || d2 > (cr + 1) * (cr + 1)) {
+                    continue;
+                }
+                ((uint32_t *)(surface_data(surface) + (size_t)y * surface_stride(surface)))[x] =
+                    d2 <= cr * cr ? 0xffffffff : 0xff000000;
+            }
+        }
+        qemu_console_update(s->con, cx - cr - 1, cy - cr - 1, 2 * cr + 3, 2 * cr + 3);
     }
     return ret;
 }

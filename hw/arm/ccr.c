@@ -127,6 +127,8 @@ static void ccr_touch_sync(DeviceState *dev)
 
     x = (uint8_t)((int64_t)s->axis[INPUT_AXIS_X] * 255 / INPUT_EVENT_ABS_MAX);
     if (!top) {                     /* no panel strip: console == head-unit image */
+        ccr_panel_cursor_set((int)((int64_t)s->axis[INPUT_AXIS_X] * 800 / INPUT_EVENT_ABS_MAX),
+                             (int)(ay * 480 / INPUT_EVENT_ABS_MAX));
         y = (uint8_t)(ay * 255 / INPUT_EVENT_ABS_MAX);
         p17fake_chr_touch_event(s->p17fake_chr, down, x, y);
         return;
@@ -139,6 +141,7 @@ static void ccr_touch_sync(DeviceState *dev)
     int ypix = (int)(ay * total / INPUT_EVENT_ABS_MAX);
     int xpix = (int)((int64_t)s->axis[INPUT_AXIS_X] * ccr_panel_width() / INPUT_EVENT_ABS_MAX);
 
+    ccr_panel_cursor_set(xpix, ypix);
     if (down && !s->prev_down) {
         s->grab = ypix < top ? 1 : 2;
     }
