@@ -454,7 +454,7 @@ enum V850FakeKeyCode {
     V850FAKE_KEY_PLAY_PAUSE = 0x4f,        /* GUI 28 */
     V850FAKE_KEY_TONE = 0x5c,              /* GUI 22 */
     V850FAKE_KEY_FAV = 0x5d,               /* GUI 27 */
-    V850FAKE_KEY_TP = 0x60,                /* GUI 24 */
+    V850FAKE_KEY_TP = 0x45,                /* GUI 50: opens Configuration > Time and Date (user: the TP button does this); the real TP function GUI 24 = code 0x60 FmToggleTP */
     V850FAKE_KEY_ECO = 0x67,               /* GUI 54 */
     V850FAKE_KEY_HOME = 0x68,              /* GUI 61 */
     V850FAKE_KEY_SOURCE = 0x69,            /* GUI 60 */
