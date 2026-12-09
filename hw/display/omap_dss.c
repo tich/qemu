@@ -1131,14 +1131,21 @@ static bool omap_dss_gfx_update(void *opaque)
     int width, height, format, bpp_bits;
     int step, linesize, first, last;
     hwaddr base;
+    bool gfx_off;
 
     if (!(s->regs[DISPC_CONTROL / 4] & 1)) {
         return true;                    /* LCDENABLE clear */
     }
 
     attr = s->regs[DISPC_GFX_ATTRIBUTES / 4];
-    if (!(attr & 1)) {
-        return true;                    /* GFXENABLE clear */
+    gfx_off = !(attr & 1);              /* GFXENABLE clear */
+    if (gfx_off) {
+        /* The graphics pipe may be off while the video pipes / the host HMI frame still show:
+         * keep compositing (background colour + overlays), just don't fetch GFX memory. */
+        if (!omap_dss_overlay_active(s)) {
+            return true;
+        }
+        attr = (attr & ~0x1eu) | (0x6 << 1);    /* any valid format; nothing is read */
     }
 
     format = (attr >> 1) & 0xf;
@@ -1240,7 +1247,7 @@ static bool omap_dss_gfx_update(void *opaque)
             s->invalidate = 1;
         }
     }
-    if (s->invalidate) {
+    if (s->invalidate && !gfx_off) {
         framebuffer_update_memory_section(&s->fbsection, s->sysmem, base,
                                           height, step);
     }
@@ -1257,9 +1264,12 @@ static bool omap_dss_gfx_update(void *opaque)
         }
     }
     first = 0;
-    framebuffer_update_display(surface, &s->fbsection, width, height,
-                               step, linesize, 0, s->invalidate,
-                               draw_line, clut, &first, &last);
+    last = height - 1;
+    if (!gfx_off) {
+        framebuffer_update_display(surface, &s->fbsection, width, height,
+                                   step, linesize, 0, s->invalidate,
+                                   draw_line, clut, &first, &last);
+    }
 
     if (omap_dss_overlay_active(s)) {
         static uint32_t *vbuf[2];
@@ -1270,7 +1280,7 @@ static bool omap_dss_gfx_update(void *opaque)
         for (i = 0; i < OMAP_DSS_NLAYERS; i++) {
             omap_dss_layer_from_regs(s, i, &layers[i]);
         }
-        if (((attr >> 1) & 0xf) == 0xc && width * height <= 1920 * 1080) {
+        if (!gfx_off && ((attr >> 1) & 0xf) == 0xc && width * height <= 1920 * 1080) {
             /* ARGB32 graphics: the compositor needs the per-pixel alpha, which the
              * console-surface draw path drops */
             static uint32_t *gbuf;

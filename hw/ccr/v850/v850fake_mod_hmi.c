@@ -77,6 +77,16 @@ static void hmi_on_idle(struct V850FakeState *s, const V850FakeModule *self)
 
 static void hmi_queue_l2_aqa(void)
 {
+    /* Mode-manager audio state (HMI_AL HandleModeMessage 0x198ee0 -> ChangeAudioSource ->
+     * DP 0x1c0000f0 = TranslateAS(mode); mode 0 = 0x15 "no source"). The GUI leaves the welcome
+     * view only if DP 0x1c0000f0 != 0x15 when AQA reports the animation stopped, so send a
+     * source before the animation request. Layout [mode][sub]; mode ids undecoded, 2 ->
+     * HMI source 1. */
+    /* HMI_AL's dwBufSize = data_len + 4 (security frames show 5 for 1 data byte), and
+     * FUN_00198ee0 requires 6, so the payload is 2 bytes: [mode][sub]. */
+    static const uint8_t mode_msg[2] = { 2, 0 };
+
+    hmi_script_add(V850FAKE_MOD_UNK12, V850FAKE_QNX_HMI_A, 0x55, mode_msg, sizeof(mode_msg));
         /*
          * AQA config frame (V850 FUN_0007a428: src ladr 0x41, dst 0x40, opcode 0x7e), relayed by
          * SS_SCM_IPC as message 0x2410 to AQA_MID and handled by HandleAqaConfigNtf
@@ -194,9 +204,10 @@ void v850fake_hmi_pm_level(unsigned level)
 {
     static bool l2_done, l3_done;
 
-    if (level == 2 && !l2_done) {
-        l2_done = true;
-        hmi_queue_l2_aqa();
+    if (level == 2) {
+        /* The AQA frames are NOT sent here: queued at PM L2 the welcome animation never starts
+         * (HMI_AL gets no AnimPlayReq); they go out after HMI_AL's 0xfe init blob (see below). */
+        (void)l2_done;
     } else if (level == 3 && !l3_done) {
         l3_done = true;
         hmi_queue_l3_burst();
@@ -233,6 +244,14 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
                      " %02x %02x..., no reply expected", m->data_len,
                      m->data[0], m->data[1], m->data[2], m->data[3],
                      m->data[4], m->data[5]);
+        {
+            static bool aqa_queued;
+
+            if (!aqa_queued) {
+                aqa_queued = true;
+                hmi_queue_l2_aqa();
+            }
+        }
         /*
          * The real V850 pushes display/vehicle state to HMI_AL on its own (HMI_AL's
          * inbound table is in v850fake_vocab.h). Push a first, decoded set once,

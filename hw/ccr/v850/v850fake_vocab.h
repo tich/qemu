@@ -355,4 +355,132 @@ QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInSecurityStatus) != 1);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInCalibrationStatus) != 14);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInTunerStatus) != 28);
 
+/* ======================================================================================
+ * Hard keys, rotary encoders and steering-wheel keys (V850 -> HMI_AL), 2026-12-09
+ * (control-panel work; see v850fake_mod_keys.c / v850fake_input.c / panel/README.md).
+ *
+ * Evidence for everything below (V850 firmware = scratchpad v850/full.c decompile of fw.bin,
+ * HMI_AL = elf_0x200ab800 decompiled with pyghidra; V850 .rodata is at file offset
+ * address - 0x17200, e.g. key table 0x10f65c -> file 0xf845c):
+ *
+ *  Hard-key frame, HMI_AL idx 5 (src 0x51, op 0x8a, handler 0x196bc8, "Key =%d Status = %d"):
+ *      51 52 8a 04 [report=1] [dev] [code] [state]
+ *    Built by V850 FUN_00099632(dev, {code, state}) at 0x99632 (header store at 0x996xx:
+ *    0x51,0x52,0x8a, len 4, data = 1, dev, code, state), called for faceplate keys (dev 1)
+ *    from FUN_0009980e (hold timeout) / the matrix scanner FUN_00099ab8 -> FUN_00099a3a
+ *    (key state array at gp-0x4708) and for steering-wheel keys (dev 3) from FUN_000d87ba
+ *    (SWC state at gp-0x279c).  Other senders: FUN_000992cc/FUN_000993ec (state fixed 1,
+ *    code = ROM index table 0x10f65c) and FUN_000a61a6 (dev 2, codes 0x29/0x2b state 4 for
+ *    events 0x11da/0x11e0; FUN_000b9be6 sends 0x5b down+up on power event 0x2510).
+ *    HMI_AL FUN_00196bc8: data[1] (dev) must be 1, 2 or 3 (dev 2 additionally drops raw state
+ *    3); code (data[2]) is translated by FUN_00196884 (table at 0x1ed978, 0x66 entries for
+ *    codes 4..0x69, 0 = ignored, see V850FakeHmiKeyToGuiId[] in v850fake_mod_keys.c) to the GUI
+ *    key id, state (data[3]) by FUN_001968b8 (table 0x1edb10): raw 1 -> GUI 1, raw 2 -> 0,
+ *    raw 3 -> -1 (dropped), raw 4 -> 1.  The pair goes to MessageBoxGui::sendGuiKeyEvent
+ *    via FUN_001a4504.  So: GUI status 0 = key down, 1 = key up; the GUI times long presses
+ *    itself (the V850's state 3 "held" frame never reaches the GUI).
+ *    V850 state machine (FUN_00099a3a, FUN_0009988c, FUN_0009980e): press -> state 2 (DOWN);
+ *    if the key has a hold threshold (ROM table 0x10fcf4, V850FakeKeyHoldMs below) and stays
+ *    down that long (ms, 1 tick = 1 ms: stuck-key cut-off at 12000) -> state 3 (HOLD);
+ *    release -> state 1 (UP) or, if state 3 was reached, state 4 (UP_AFTER_HOLD).
+ *
+ *  Rotary frame, HMI_AL idx 11 (src 0x51, op 0x8b, handler 0x196d78, "Rotate Key =%d Offset=%d"):
+ *      51 52 8b 02 [encoder] [offset]
+ *    Built by V850 FUN_000995c4 (clockwise, delta < 0x80, table 0x10f9cc) / FUN_00099556
+ *    (counter-clockwise, delta >= 0x80, table 0x10f9fc) called from FUN_00099ab8 for matrix
+ *    groups >= 7.  Both tables list the same four encoder ids {1,2,6,3}; the offset byte is
+ *    the signed detent count.  HMI_AL FUN_00196d78 maps the encoder id with FUN_00196824
+ *    (table 0x1ed968, ids 0..6 -> GUI rotary id {0,3,5,4,0,0,4}) and calls
+ *    MessageBoxGui::sendGuiRotaryEvent(id, offset(signed char), 1) (FUN_001a57e8).
+ *
+ *  Touch frame (NOT a V850 frame, for reference): 51 52 8f 0a ... is emitted by SS_TSI from
+ *    the P17 touch controller (HMI_AL idx 12, FUN_00196ee0 -> sendGuiTSIEvent).  The two
+ *    coordinate bytes are scaled to 800x480 by HMI_AL.
+ *
+ *  Steering-wheel key index -> code, V850 FUN_000d88c0 (index 0..6 = decoded SWC resistor
+ *    ladder/LIN button): 0->0x39, 1->0x3a (only when DAT_000fe01b==1 and mode==6, i.e. in
+ *    a media source), 2->0x4d, 3->0x44, 4->0x4e, 5->0x0e, 6->0x0f.
+ *
+ *  What is NOT known: which faceplate button produces which code.  The matrix-bit -> code
+ *    map (48 bytes) is read from the V850's EEPROM item 0x3f (FUN_0007d70c, 48 bytes at
+ *    EEPROM offset 0xbe8 per the item table at 0x10a96a) and has no ROM default, and no
+ *    string in HMI_AL/HMI (the GUI) names a key.  The names given to codes below are
+ *    therefore marked V850FAKE_KEYCONF_GUESS in v850fake_mod_keys.c and must be confirmed on
+ *    the running GUI (panel "raw code" probe).  Only the frame layout, state semantics, SWC
+ *    codes and hold thresholds are firm.
+ * ====================================================================================== */
+
+/* Byte 1 of the 0x8a frame (HMI_AL accepts 1..3 only). */
+enum V850FakeKeyDev {
+    V850FAKE_KEYDEV_FACEPLATE = 1,   /* FUN_00099632(1,...) from the matrix scanner */
+    V850FAKE_KEYDEV_OTHER = 2,       /* FUN_000a61a6: events 0x11da/0x11e0 (codes 0x29/0x2b, state 4) */
+    V850FAKE_KEYDEV_STEERING = 3,    /* FUN_00099632(3,...) from the SWC module (FUN_000d87ba) */
+};
+
+/* Byte 3 of the 0x8a frame (V850 FUN_00099a3a / FUN_0009988c). */
+enum V850FakeKeyState {
+    V850FAKE_KEYSTATE_UP = 1,            /* released before the hold threshold -> GUI status 1 */
+    V850FAKE_KEYSTATE_DOWN = 2,          /* pressed -> GUI status 0 */
+    V850FAKE_KEYSTATE_HOLD = 3,          /* hold threshold reached; HMI_AL drops it */
+    V850FAKE_KEYSTATE_UP_AFTER_HOLD = 4, /* released after HOLD -> GUI status 1 */
+};
+
+/* HMI key codes (byte 2 of the 0x8a frame).  Valid range 4..0x69; HMI_AL ignores codes whose
+ * GUI id is 0.  SWC_* are firm (FUN_000d88c0); the rest are best-guess placeholders. */
+enum V850FakeKeyCode {
+    /* steering wheel, firm */
+    V850FAKE_KEY_SWC_VOL_UP_GUESS = 0x0e,  /* swc idx 5; GUI 13 (volume up/down are paired 12/13) */
+    V850FAKE_KEY_SWC_VOL_DOWN_GUESS = 0x0f,/* swc idx 6; GUI 12 */
+    V850FAKE_KEY_SWC_SEEK_A = 0x39,        /* swc idx 0, media source only; GUI 46 */
+    V850FAKE_KEY_SWC_SEEK_B = 0x3a,        /* swc idx 1, media source only; GUI 45 */
+    V850FAKE_KEY_SWC_3 = 0x44,             /* swc idx 3; GUI 49 */
+    V850FAKE_KEY_SWC_2 = 0x4d,             /* swc idx 2 (always sent, wake key); GUI 2 */
+    V850FAKE_KEY_SWC_4 = 0x4e,             /* swc idx 4; GUI 1 */
+
+    /* faceplate, placeholders (see the block comment) */
+    V850FAKE_KEY_TEMP_L_UP = 0x04, V850FAKE_KEY_TEMP_L_DOWN = 0x05,
+    V850FAKE_KEY_TEMP_R_UP = 0x06, V850FAKE_KEY_TEMP_R_DOWN = 0x07,
+    V850FAKE_KEY_FAN_UP = 0x08, V850FAKE_KEY_FAN_DOWN = 0x09,
+    V850FAKE_KEY_TONE = 0x0a,              /* hold 700 ms */
+    V850FAKE_KEY_HOME = 0x0b,              /* wake key (FUN_00099632 sends 0x926 on its down) */
+    V850FAKE_KEY_AUTO = 0x10, V850FAKE_KEY_CLIMATE = 0x11,
+    V850FAKE_KEY_DEFROST_FRONT = 0x12, V850FAKE_KEY_DEFROST_REAR = 0x13,
+    V850FAKE_KEY_SEAT_L = 0x14, V850FAKE_KEY_SEAT_R = 0x15,
+    V850FAKE_KEY_ECO = 0x17,
+    V850FAKE_KEY_BACK = 0x18, V850FAKE_KEY_SOURCE = 0x19, V850FAKE_KEY_CONFIG = 0x1a,
+    V850FAKE_KEY_TUNE_PUSH = 0x1d,
+    V850FAKE_KEY_FAV = 0x1e, V850FAKE_KEY_MUTE = 0x1f,
+    V850FAKE_KEY_AS = 0x22, V850FAKE_KEY_INFO = 0x23,
+    V850FAKE_KEY_POWER = 0x24,             /* VOL push; hold 500 ms, wake key */
+    V850FAKE_KEY_PLAY_PAUSE = 0x27,
+    V850FAKE_KEY_TP = 0x3d,
+    V850FAKE_KEY_SEEK_DOWN = 0x42, V850FAKE_KEY_SEEK_UP = 0x43,
+    V850FAKE_KEY_PHONE = 0x45,             /* wake key */
+};
+
+/* Encoder ids of the 0x8b frame (tables 0x10f9cc/0x10f9fc) and the GUI rotary id HMI_AL gives them. */
+enum V850FakeEncoder {
+    V850FAKE_ENC_1 = 1,   /* -> GUI rotary 3 */
+    V850FAKE_ENC_2 = 2,   /* -> GUI rotary 5 */
+    V850FAKE_ENC_3 = 3,   /* -> GUI rotary 4 */
+    V850FAKE_ENC_6 = 6,   /* -> GUI rotary 4 */
+};
+
+/* Payload of 51 52 8a (HMI_KEY_STATUS). */
+struct V850FakeInKeyStatus {
+    uint8_t report;       /* always 1 (unused by HMI_AL) */
+    uint8_t dev;          /* enum V850FakeKeyDev */
+    uint8_t code;         /* enum V850FakeKeyCode / raw 4..0x69 */
+    uint8_t state;        /* enum V850FakeKeyState */
+} QEMU_PACKED;
+
+/* Payload of 51 52 8b (HMI_OP8B). */
+struct V850FakeInRotary {
+    uint8_t encoder;      /* enum V850FakeEncoder */
+    int8_t offset;        /* signed detent count, >0 clockwise */
+} QEMU_PACKED;
+
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInKeyStatus) != 4);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInRotary) != 2);
+
 #endif /* V850FAKE_VOCAB_H */

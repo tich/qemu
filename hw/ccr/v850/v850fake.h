@@ -35,4 +35,7 @@ DeviceState *v850fake_create(void);
  */
 uint32_t v850fake_txrx(void *opaque, uint32_t val, int bits);
 
+/* Hooks the "v850in" chardev (if present) up to the key/knob injector (v850fake_input.c). */
+void v850fake_input_attach(DeviceState *dev);
+
 #endif

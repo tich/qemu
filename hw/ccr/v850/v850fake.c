@@ -1455,5 +1455,6 @@ DeviceState *v850fake_create(void)
     DeviceState *dev = qdev_new(TYPE_V850FAKE);
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    v850fake_input_attach(dev);
     return dev;
 }
