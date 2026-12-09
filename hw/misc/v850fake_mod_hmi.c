@@ -55,13 +55,10 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
         /*
          * The real V850 pushes display/vehicle state to HMI_AL on its own (HMI_AL's
          * inbound table is in v850fake_vocab.h). Push a first, decoded set once,
-         * right after HMI_AL announces itself: security unlocked (otherwise the HMI
-         * shows a "Locked" screen), battery connected, a tuner station, day mode.
+         * right after HMI_AL announces itself: battery connected, a tuner station,
+         * day mode. (Not the security message: any state of it draws a lock page.)
          */
         if (!pushed) {
-            static const struct V850FakeInSecurityStatus sec = {
-                .state = V850FAKE_SECURITY_UNLOCKED,
-            };
             static const struct V850FakeInCalibrationStatus cal = {
                 .type = V850FAKE_CAL_TYPE_BATTERY,
                 .battery_disconnected = 0,
@@ -73,12 +70,8 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
             static const struct V850FakeInNavDimming day = { .night = 0 };
 
             pushed = true;
-            v850fake_log(self, m, "pushing SECURITY_STATUS (unlocked), "
-                         "CALIBRATION_STATUS (battery connected), TUNER_FREQ "
-                         "(FM 101.1), NAV_DIMMING (day)");
-            v850fake_send(s, self, V850FAKE_MOD_SECURITY, V850FAKE_QNX_HMI_A,
-                          V850FAKE_IN_SECURITY_STATUS,
-                          (const uint8_t *)&sec, sizeof(sec));
+            v850fake_log(self, m, "pushing CALIBRATION_STATUS (battery connected), "
+                         "TUNER_FREQ (FM 101.1), NAV_DIMMING (day)");
             v850fake_send(s, self, V850FAKE_MOD_HMI, V850FAKE_QNX_HMI_A,
                           V850FAKE_IN_HMI_CALIBRATION_STATUS,
                           (const uint8_t *)&cal, sizeof(cal));

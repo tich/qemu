@@ -204,10 +204,20 @@ struct V850FakeInNavDimming {
  * [src][dst][opcode][len]. So a payload is the concatenation of its fields below.
  */
 
-/* SECURITY/0xbd: theft-lock state. 8 = unlocked/OK; anything else (incl. the all-zero
- * payload) makes the HMI show a "Locked" screen. Other values map through FUN_0019d5b8
- * to DP 0x35000000 (not decoded). */
-#define V850FAKE_SECURITY_UNLOCKED 8
+/*
+ * SECURITY/0xbd: theft-lock state; the HMI draws a full-screen status page for it.
+ * HandleSecurityMessage (FUN_0019d5e8) maps data[0]: 8 -> DP 0x1c00006e=1 (no DP 0x35000000),
+ * everything else -> DP 0x1c00006e=0 and DP 0x35000000 = {2:0, 3:3, 4:3, 5:2, 6:2, 7:2,
+ * other:1}. Observed on screen (2026-12-08): 0, 1 and 9+ "Locked" (also what an all-zero
+ * payload does!), 2 "No VIN", 8 "CALIBRATE", 3..7 plain black (no lock page). With no
+ * security message at all the HMI stays on its initial black frame, so DO NOT push this
+ * message unless deliberately testing the lock pages.
+ */
+enum V850FakeSecurityState {
+    V850FAKE_SECURITY_LOCKED = 1,   /* also 0 and 9+ */
+    V850FAKE_SECURITY_NO_VIN = 2,
+    V850FAKE_SECURITY_CALIBRATE = 8,
+};
 struct V850FakeInSecurityStatus {
     uint8_t state;
 } QEMU_PACKED;
