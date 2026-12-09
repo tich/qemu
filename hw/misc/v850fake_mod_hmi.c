@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "v850fake_priv.h"
+#include "v850fake_vocab.h"
 
 static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
                        const V850Msg *m)
@@ -44,12 +45,52 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
                          m->data[0], m->data[1]);
         }
         return true;
-    case 0xfe:
+    case 0xfe: {
+        static bool pushed;
+
         v850fake_log(self, m, "HMI init blob, %u byte(s): %02x %02x %02x %02x"
                      " %02x %02x..., no reply expected", m->data_len,
                      m->data[0], m->data[1], m->data[2], m->data[3],
                      m->data[4], m->data[5]);
+        /*
+         * The real V850 pushes display/vehicle state to HMI_AL on its own (HMI_AL's
+         * inbound table is in v850fake_vocab.h). Push a first, decoded set once,
+         * right after HMI_AL announces itself: security unlocked (otherwise the HMI
+         * shows a "Locked" screen), battery connected, a tuner station, day mode.
+         */
+        if (!pushed) {
+            static const struct V850FakeInSecurityStatus sec = {
+                .state = V850FAKE_SECURITY_UNLOCKED,
+            };
+            static const struct V850FakeInCalibrationStatus cal = {
+                .type = V850FAKE_CAL_TYPE_BATTERY,
+                .battery_disconnected = 0,
+            };
+            static const struct V850FakeInTunerStatus tuner = {
+                .mode = 0, .freq_bcd_hi = 0x10, .freq_bcd_lo = 0x11, /* FM 101.1 */
+                .station_name = "CCR FM  ",
+            };
+            static const struct V850FakeInNavDimming day = { .night = 0 };
+
+            pushed = true;
+            v850fake_log(self, m, "pushing SECURITY_STATUS (unlocked), "
+                         "CALIBRATION_STATUS (battery connected), TUNER_FREQ "
+                         "(FM 101.1), NAV_DIMMING (day)");
+            v850fake_send(s, self, V850FAKE_MOD_SECURITY, V850FAKE_QNX_HMI_A,
+                          V850FAKE_IN_SECURITY_STATUS,
+                          (const uint8_t *)&sec, sizeof(sec));
+            v850fake_send(s, self, V850FAKE_MOD_HMI, V850FAKE_QNX_HMI_A,
+                          V850FAKE_IN_HMI_CALIBRATION_STATUS,
+                          (const uint8_t *)&cal, sizeof(cal));
+            v850fake_send(s, self, V850FAKE_MOD_TUNER, V850FAKE_QNX_HMI_A,
+                          V850FAKE_IN_TUNER_TUNER_FREQ,
+                          (const uint8_t *)&tuner, sizeof(tuner));
+            v850fake_send(s, self, V850FAKE_MOD_HMI, V850FAKE_QNX_HMI_A,
+                          V850FAKE_IN_HMI_NAV_DIMMING,
+                          (const uint8_t *)&day, sizeof(day));
+        }
         return true;
+    }
     case 0xa3:
         v850fake_log(self, m, "MediaService state %u (raw; enum not decoded),"
                      " no reply expected", m->data[0]);

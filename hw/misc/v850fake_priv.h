@@ -46,6 +46,9 @@ struct V850FakeModule {
     /* Optional: called once when the link comes up, so a module can
      * send its own unsolicited startup messages. */
     void (*on_link_up)(struct V850FakeState *s, const V850FakeModule *self);
+    /* Optional: called each time the link arms an idle frame (nothing queued),
+     * so a module can feed one unsolicited message per idle slot. */
+    void (*on_idle)(struct V850FakeState *s, const V850FakeModule *self);
 };
 
 /* Queue a type-1 message src->dst/id with `len` data bytes. */

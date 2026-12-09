@@ -207,6 +207,7 @@
 #include "qemu/osdep.h"
 #include "hw/misc/v850fake.h"
 #include "v850fake_priv.h"
+#include "v850fake_vocab.h"
 #include "hw/core/qdev.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
@@ -282,7 +283,6 @@ struct V850FakeState {
     bool sreq_level;
     QEMUTimer *srdy_retry_timer;
     QEMUTimer *srdy_defer_timer;   /* deferred SRDY edge, link state UP */
-    bool boot_marker_logged;       /* see "boot marker" log in handle */
     bool sreq_on_defer;            /* also pulse SREQ when that edge fires */
 
     /* Position within the current full-duplex 140-byte exchange. */
@@ -477,6 +477,8 @@ static void v850fake_srdy_defer_tick(void *opaque)
     qemu_set_irq(s->srdy, s->srdy_level);
 }
 
+static void v850fake_notify_idle(V850FakeState *s);
+
 static void v850fake_arm_next_frame(V850FakeState *s)
 {
     uint16_t ack = s->last_rx_seq;
@@ -496,6 +498,7 @@ static void v850fake_arm_next_frame(V850FakeState *s)
         s->txq_head = (s->txq_head + 1) % V850FAKE_TXQ_LEN;
         s->txq_count--;
     } else {
+        v850fake_notify_idle(s);
         seq = s->tx_seq; /* idle/ack-only: repeat, don't consume a new one */
         wr_le16(s->txbuf + 4, 0);    /* len -- type 0 carries no payload */
         s->txbuf[8] = 0;             /* type 0: idle/ack-only */
@@ -605,29 +608,14 @@ enum {
  * route table below. See v850fake_qnx_client_name() for lookup by any
  * byte (used for logging, not just these table entries).
  */
-enum {
-    V850FAKE_QNX_POWER_MANAGER = 0x03,
-    V850FAKE_QNX_SYSMGR        = 0x08,
-    V850FAKE_QNX_USBUPDT       = 0x0c,
-    V850FAKE_QNX_TSI           = 0x33,
-    V850FAKE_QNX_BROWSER_QUE_A = 0x34,
-    V850FAKE_QNX_BROWSER_QUE_B = 0x35,
-    V850FAKE_QNX_AQA           = 0x40,
-    V850FAKE_QNX_HMI_A         = 0x52,
-    V850FAKE_QNX_CAMERA        = 0x53,
-    V850FAKE_QNX_NAVI_QUEUE    = 0x58,
-    V850FAKE_QNX_NAVI_SPEED    = 0x5a,
-    V850FAKE_QNX_MMP_DIAG_A    = 0x5b,
-    V850FAKE_QNX_BT            = 0x6e,
-    V850FAKE_QNX_HMI_B         = 0x71,
-    V850FAKE_QNX_AAP           = 0x72,
-    V850FAKE_QNX_WIFI          = 0x8f,
-    V850FAKE_QNX_MMP_DIAG_B    = 0xaa,
-    V850FAKE_QNX_V850_PROXY    = 0xab,
-    V850FAKE_QNX_XM_DATA       = 0xc6,
-    V850FAKE_QNX_MEDIA_SERVICE = 0xd0,
-    V850FAKE_QNX_HMI_C         = 0xe8,
+/* QNX client address constants live in v850fake_vocab.h (V850FakeQnxAddr). */
+
+const struct V850FakeInboundEntry v850fake_inbound_table[] = {
+#define V850FAKE_X_ROW(i, src, op, name, h, desc) { src, op, h, #name, desc },
+    V850FAKE_INBOUND_LIST(V850FAKE_X_ROW)
+#undef V850FAKE_X_ROW
 };
+const size_t v850fake_inbound_count = ARRAY_SIZE(v850fake_inbound_table);
 
 struct V850FakeQnxClient {
     uint8_t addr;
@@ -949,6 +937,17 @@ static bool v850fake_try_module(V850FakeState *s, const V850Msg *m)
     return false;
 }
 
+static void v850fake_notify_idle(V850FakeState *s)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(v850fake_modules); i++) {
+        if (v850fake_modules[i]->on_idle) {
+            v850fake_modules[i]->on_idle(s, v850fake_modules[i]);
+        }
+    }
+}
+
 static void v850fake_notify_link_up(V850FakeState *s)
 {
     size_t i;
@@ -1225,17 +1224,6 @@ static void v850fake_process_frame(V850FakeState *s)
             if (v850fake_trace_frames()) {
                 qemu_log_mask(LOG_UNIMP,
                               "v850fake: dropping duplicate seq=%u\n", seq);
-            }
-            /*
-             * Tooling (ccrvm, boot-wait loops) treats the first duplicate at
-             * seq >= 50 as "boot is done"; keep exactly one line for that
-             * now that the per-duplicate log is off by default.
-             */
-            if (seq >= 50 && !s->boot_marker_logged) {
-                s->boot_marker_logged = true;
-                qemu_log_mask(LOG_UNIMP,
-                              "v850fake: boot marker (first duplicate at "
-                              "seq>=50, seq=%u)\n", seq);
             }
             break;
         }

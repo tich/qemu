@@ -1,0 +1,251 @@
+/*
+ * v850fake vocabulary: addresses, modules and message ids on the V850 <-> QNX
+ * SPI link, as recovered by reverse engineering the QNX side (2026-12-08).
+ * See investigations/qnx-panasonic-emulation/LOG.md ("inbound V850->HMI_AL
+ * message table") and reference/hmi_al_inbound_ipc_table.txt.
+ *
+ * Wire frame (type 1): [src][dst][opcode][len][data...].
+ *
+ *  - QNX -> V850: dst is a V850-side *module address* (V850FakeModAddr), src is
+ *    the QNX client's logical address (V850FakeQnxAddr).
+ *  - V850 -> QNX: src is a V850FakeModAddr, dst is a V850FakeQnxAddr that
+ *    SS_SCM_IPC (IPCTask_LADR_MID_Map_Tbl) maps to a QNX message queue.
+ *    HMI_AL (HMI_MID) then dispatches on (src, opcode) through a 61-entry
+ *    static table (HandleIPCMessage, elf_0x200ab800 @ 0x13a780, table @ 0x275a18).
+ *
+ * Only payload layouts that were actually decoded are given as structs; the
+ * rest are documented in V850FAKE_INBOUND_LIST's description.
+ */
+#ifndef V850FAKE_VOCAB_H
+#define V850FAKE_VOCAB_H
+
+#include "qemu/osdep.h"
+
+/* QNX client logical addresses (dst of V850->QNX frames, src of QNX->V850). */
+enum V850FakeQnxAddr {
+    V850FAKE_QNX_POWER_MANAGER = 0x03,  /* queue PowerManager */
+    V850FAKE_QNX_SYSMGR        = 0x08,  /* SYSMGR_MID */
+    V850FAKE_QNX_USBUPDT       = 0x0c,  /* USBUPDT_MID */
+    V850FAKE_QNX_TSI           = 0x33,  /* TSI_MID */
+    V850FAKE_QNX_BROWSER_QUE_A = 0x34,  /* BROWSER_QUE */
+    V850FAKE_QNX_BROWSER_QUE_B = 0x35,  /* BROWSER_QUE */
+    V850FAKE_QNX_AQA           = 0x40,  /* AQA_MID (animation service) */
+    V850FAKE_QNX_HMI_A         = 0x52,  /* HMI_MID (HMI_AL) */
+    V850FAKE_QNX_CAMERA        = 0x53,  /* CAMERA_MID */
+    V850FAKE_QNX_NAVI_QUEUE    = 0x58,  /* NAVI_QUEUE */
+    V850FAKE_QNX_NAVI_SPEED    = 0x5a,  /* NAVI_SPEED */
+    V850FAKE_QNX_MMP_DIAG_A    = 0x5b,  /* MMP_DIAG_MID */
+    V850FAKE_QNX_BT            = 0x6e,  /* BT_MID */
+    V850FAKE_QNX_HMI_B         = 0x71,  /* HMI_MID */
+    V850FAKE_QNX_AAP           = 0x72,  /* AAP_MID */
+    V850FAKE_QNX_WIFI          = 0x8f,  /* WIFI_MID */
+    V850FAKE_QNX_MMP_DIAG_B    = 0xaa,  /* MMP_DIAG_MID */
+    V850FAKE_QNX_V850_PROXY    = 0xab,  /* V850_PROXY_MID */
+    V850FAKE_QNX_XM_DATA       = 0xc6,  /* XM_DATA_MID */
+    V850FAKE_QNX_MEDIA_SERVICE = 0xd0,  /* MediaService */
+    V850FAKE_QNX_HMI_C         = 0xe8,  /* HMI_MID */
+};
+
+/*
+ * SS_SCM_IPC's queue index (IPCTask_LADR_MID_Map_Tbl value) for each QNX client
+ * queue; index order of the destination name table at 0x165e0 in SS_SCM_IPC.
+ */
+enum V850FakeQnxQueue {
+    V850FAKE_Q_NULL_MID = 0, V850FAKE_Q_MEDIA_SERVICE = 1, V850FAKE_Q_HMI_MID = 2,
+    V850FAKE_Q_AQA_MID = 3, V850FAKE_Q_POWER_MANAGER = 4, V850FAKE_Q_IPC_MID = 5,
+    V850FAKE_Q_MMP_DIAG_MID = 6, V850FAKE_Q_CAMERA_MID = 7, V850FAKE_Q_USBUPDT_MID = 8,
+    V850FAKE_Q_BT_MID = 9, V850FAKE_Q_AAP_MID = 10, V850FAKE_Q_TSI_MID = 11,
+    V850FAKE_Q_SYSMGR_MID = 12, V850FAKE_Q_NAVI_QUEUE = 13, V850FAKE_Q_XM_DATA_MID = 14,
+    V850FAKE_Q_BROWSER_QUE = 15, V850FAKE_Q_WIFI_MID = 16, V850FAKE_Q_NAVI_SPEED = 17,
+    V850FAKE_Q_V850_PROXY_MID = 18,
+};
+
+/*
+ * V850-side module addresses: the src of every V850->QNX frame HMI_AL handles
+ * and the dst of QNX->V850 "passthrough" frames (v850fake_routes[]). Names come
+ * from the HMI_AL source file named in each handler's log strings; "UNK" ones have
+ * no identifying string yet.
+ */
+enum V850FakeModAddr {
+    V850FAKE_MOD_UNK07 = 0x07,  /* unnamed */
+    V850FAKE_MOD_AUDIO = 0x11,  /* audio_module.cpp handlers (adjacent to HandleAudioSrcChangeMsg) */
+    V850FAKE_MOD_UNK12 = 0x12,  /* handlers near hmi_proxy_module.cpp; unnamed */
+    V850FAKE_MOD_UNK3A = 0x3a,  /* unnamed */
+    V850FAKE_MOD_HMI = 0x51,  /* hmi_proxy_module.cpp: keys, calibration, dimming, EDI, audio src */
+    V850FAKE_MOD_RVC = 0x5c,  /* RVC_module.cpp rear-vision camera */
+    V850FAKE_MOD_TUNER = 0x60,  /* tuner_module.cpp */
+    V850FAKE_MOD_CD = 0x61,  /* CD_Module.cpp / media */
+    V850FAKE_MOD_UNK82 = 0x82,  /* unnamed; 0xb5 handler logs "DeviceType" */
+    V850FAKE_MOD_CAL = 0xa0,  /* CAL / GMLAN pid diag (v850fake_mod_cal.c) */
+    V850FAKE_MOD_DAB = 0xc4,  /* DAB station list */
+    V850FAKE_MOD_XM = 0xcf,  /* XM_module.cpp */
+    V850FAKE_MOD_UNKE0 = 0xe0,  /* unnamed */
+    V850FAKE_MOD_UNKE2 = 0xe2,  /* unnamed */
+    V850FAKE_MOD_SECURITY = 0xeb,  /* security_module.cpp: HandleSecurityMessage (theft lock state) */
+};
+
+/*
+ * HMI_AL inbound handler table, one X() per entry:
+ *   X(index, src (V850FakeModAddr), opcode, ENUM_NAME, handler address in elf_0x200ab800, "meaning")
+ */
+#define V850FAKE_INBOUND_LIST(X) \
+    X(0, V850FAKE_MOD_AUDIO, 0x05, AUDIO_OP05, 0x18e5cc, "unnamed handler") \
+    X(1, V850FAKE_MOD_AUDIO, 0x0c, AUDIO_OP0C, 0x18e720, "unnamed handler") \
+    X(2, V850FAKE_MOD_HMI, 0xef, HMI_AUDIO_SRC_CHANGE, 0x18e310, "HandleAudioSrcChangeMsg: data[0]==1 -> speech source change playing (HMI event 0x174), else failed (0x173)") \
+    X(3, V850FAKE_MOD_DAB, 0xa7, DAB_OPA7, 0x1211d4, "unnamed handler") \
+    X(4, V850FAKE_MOD_HMI, 0x09, HMI_OP09, 0x110b3c, "unnamed handler") \
+    X(5, V850FAKE_MOD_HMI, 0x8a, HMI_KEY_STATUS, 0x196bc8, "hmi_proxy_module: 'Key =%d Status = %d' hard-key event") \
+    X(6, V850FAKE_MOD_HMI, 0xe2, HMI_OPE2, 0x183234, "unnamed handler") \
+    X(7, V850FAKE_MOD_HMI, 0x65, HMI_OP65, 0x139c64, "unnamed handler") \
+    X(8, V850FAKE_MOD_UNK3A, 0x67, UNK3A_OP67, 0x139c50, "unnamed handler") \
+    X(9, V850FAKE_MOD_HMI, 0xa4, HMI_OPA4, 0x19d468, "unnamed handler") \
+    X(10, V850FAKE_MOD_HMI, 0xe7, HMI_OPE7, 0x117520, "unnamed handler") \
+    X(11, V850FAKE_MOD_HMI, 0x8b, HMI_OP8B, 0x196d78, "unnamed handler") \
+    X(12, V850FAKE_MOD_HMI, 0x8f, HMI_OP8F, 0x196ee0, "unnamed handler") \
+    X(13, V850FAKE_MOD_UNKE0, 0xbb, UNKE0_OPBB, 0x13a470, "unnamed handler") \
+    X(14, V850FAKE_MOD_UNK12, 0x55, UNK12_OP55, 0x198ee0, "unnamed handler") \
+    X(15, V850FAKE_MOD_UNK82, 0xbc, UNK82_OPBC, 0x17356c, "unnamed handler") \
+    X(16, V850FAKE_MOD_UNK07, 0x04, UNK07_OP04, 0x172794, "unnamed handler") \
+    X(17, V850FAKE_MOD_SECURITY, 0xbd, SECURITY_STATUS, 0x19d5e8, "HandleSecurityMessage: data[0]==8 -> unlocked (DP 0x1c00006e=1); any other value -> locked screen (DP 0x1c00006e=0, DP 0x35000000=mapped state)") \
+    X(18, V850FAKE_MOD_UNKE2, 0xee, UNKE2_OPEE, 0x18263c, "unnamed handler") \
+    X(19, V850FAKE_MOD_CD, 0xb4, CD_OPB4, 0x115cfc, "unnamed handler") \
+    X(20, V850FAKE_MOD_CD, 0xbf, CD_OPBF, 0x115e28, "unnamed handler") \
+    X(21, V850FAKE_MOD_TUNER, 0xb3, TUNER_OPB3, 0x19dedc, "unnamed handler") \
+    X(22, V850FAKE_MOD_XM, 0xa8, XM_XM_STATUS, 0x18c888, "HandleXMStatusMessage: PriScrInfoReq/SID") \
+    X(23, V850FAKE_MOD_XM, 0x84, XM_OP84, 0x18c2c8, "unnamed handler") \
+    X(24, V850FAKE_MOD_XM, 0xcc, XM_OPCC, 0x18bf5c, "unnamed handler") \
+    X(25, V850FAKE_MOD_XM, 0x83, XM_OP83, 0x18be44, "unnamed handler") \
+    X(26, V850FAKE_MOD_TUNER, 0xb6, TUNER_OPB6, 0x19f9f4, "unnamed handler") \
+    /* idx 27: duplicate (src,op) V850FAKE_MOD_TUNER/0xb3, same handler -- omitted */ \
+    X(28, V850FAKE_MOD_HMI, 0xb7, HMI_OPB7, 0x19d8ec, "unnamed handler") \
+    X(29, V850FAKE_MOD_TUNER, 0xb0, TUNER_TUNER_FREQ, 0x1a006c, "tuner_module: general/FM frequency (BCD) + step") \
+    X(30, V850FAKE_MOD_TUNER, 0xb2, TUNER_TUNER_EVENT, 0x19dff4, "tuner_module: 'Event %d Received from Tuner' (seek/AS cancelled...)") \
+    X(31, V850FAKE_MOD_UNKE2, 0xea, UNKE2_OPEA, 0x121714, "unnamed handler") \
+    X(32, V850FAKE_MOD_UNKE2, 0xe9, UNKE2_OPE9, 0x1801c0, "unnamed handler") \
+    X(33, V850FAKE_MOD_UNKE2, 0xe5, UNKE2_OPE5, 0x11118c, "unnamed handler") \
+    X(34, V850FAKE_MOD_UNKE2, 0x07, UNKE2_OP07, 0x1175e0, "unnamed handler") \
+    X(35, V850FAKE_MOD_TUNER, 0xc5, TUNER_OPC5, 0x18292c, "unnamed handler") \
+    X(36, V850FAKE_MOD_RVC, 0x75, RVC_RVC_PA_OVERLAY, 0x178ef4, "HandleRVSPAOverlayMessage: steering-wheel angle, guideline path") \
+    X(37, V850FAKE_MOD_RVC, 0x72, RVC_RVC_CONFIG, 0x176b3c, "HandleRVSConfigMessage: camera/zones/guidelines available+enabled") \
+    X(38, V850FAKE_MOD_RVC, 0x70, RVC_RVC_STATUS, 0x179354, "HandleRVSStatusMessage: RVC Status, EDI/RVC brightness") \
+    X(39, V850FAKE_MOD_AUDIO, 0x01, AUDIO_OP01, 0x18e51c, "unnamed handler") \
+    X(40, V850FAKE_MOD_AUDIO, 0x03, AUDIO_OP03, 0x18e46c, "unnamed handler") \
+    X(41, V850FAKE_MOD_UNK12, 0x23, UNK12_OP23, 0x198904, "unnamed handler") \
+    X(42, V850FAKE_MOD_UNK12, 0x28, UNK12_OP28, 0x1987e8, "unnamed handler") \
+    X(43, V850FAKE_MOD_UNK12, 0x20, UNK12_OP20, 0x1989c8, "unnamed handler") \
+    X(44, V850FAKE_MOD_CAL, 0x57, CAL_GMLAN_PID_DIAG, 0x12e5d4, "HandleGM_LanPidMsg: GM status VrStarted/command id") \
+    X(45, V850FAKE_MOD_AUDIO, 0x5b, AUDIO_OP5B, 0x12d950, "unnamed handler") \
+    X(46, V850FAKE_MOD_CAL, 0x5d, CAL_OP5D, 0x12d8a0, "unnamed handler") \
+    X(47, V850FAKE_MOD_CD, 0xb5, CD_OPB5, 0x1143e4, "unnamed handler") \
+    X(48, V850FAKE_MOD_TUNER, 0xb5, TUNER_OPB5, 0x1a068c, "unnamed handler") \
+    X(49, V850FAKE_MOD_TUNER, 0xcf, TUNER_OPCF, 0x19e82c, "unnamed handler") \
+    X(50, V850FAKE_MOD_XM, 0xb5, XM_OPB5, 0x1a068c, "unnamed handler") \
+    X(51, V850FAKE_MOD_DAB, 0xb5, DAB_DAB_STATION_LIST, 0x11fa50, "HMI_DAB_STATION_RECORD_UPDATE station list records") \
+    X(52, V850FAKE_MOD_UNK82, 0xb5, UNK82_OPB5, 0x170eec, "unnamed handler") \
+    X(53, V850FAKE_MOD_UNKE2, 0xec, UNKE2_OPEC, 0x117424, "unnamed handler") \
+    X(54, V850FAKE_MOD_HMI, 0xec, HMI_CALIBRATION_STATUS, 0x196a54, "HandleCalibrationMessage: data[0]==0x0a -> DP_ID_GLOBAL_BATTERY_DISCONNECTED_INT") \
+    X(55, V850FAKE_MOD_CD, 0xec, CD_CD_REGION_ERROR, 0x115350, "CD_Module: Region Code Error") \
+    X(56, V850FAKE_MOD_HMI, 0xd2, HMI_OPD2, 0x1140d4, "unnamed handler") \
+    X(57, V850FAKE_MOD_CAL, 0xec, CAL_OPEC, 0x182c64, "unnamed handler") \
+    X(58, V850FAKE_MOD_HMI, 0xe1, HMI_NAV_DIMMING, 0x10dcf4, "HandleNAVDimmingInfo: tDimmingInfo night status (0=day,1=night); also AQA image-path (/images/OpelDay|Night) for brand 9/0xe/0x10/0x11") \
+    X(59, V850FAKE_MOD_UNKE2, 0xc3, UNKE2_OPC3, 0x1773d0, "unnamed handler") \
+    X(60, V850FAKE_MOD_HMI, 0xd3, HMI_EDI_READY, 0x176e9c, "HandleEDIReadyEvent: EDI sessionID / confirmation from v850")
+
+/* One enumerator per inbound (src,opcode): V850FAKE_IN_<MODULE>_<NAME> = opcode. Opcodes
+ * are only unique per source, so use v850fake_inbound_find() for lookup by pair. */
+enum V850FakeInboundOp {
+#define V850FAKE_X_ENUM(i, src, op, name, h, desc) V850FAKE_IN_##name = op,
+    V850FAKE_INBOUND_LIST(V850FAKE_X_ENUM)
+#undef V850FAKE_X_ENUM
+};
+
+struct V850FakeInboundEntry {
+    uint8_t src;
+    uint8_t opcode;
+    uint32_t handler;      /* HMI_AL function address */
+    const char *name;
+    const char *desc;
+};
+
+/* Defined in v850fake.c from V850FAKE_INBOUND_LIST. */
+extern const struct V850FakeInboundEntry v850fake_inbound_table[];
+extern const size_t v850fake_inbound_count;
+
+static inline const struct V850FakeInboundEntry *
+v850fake_inbound_find(uint8_t src, uint8_t opcode)
+{
+    size_t i;
+
+    for (i = 0; i < v850fake_inbound_count; i++) {
+        if (v850fake_inbound_table[i].src == src &&
+            v850fake_inbound_table[i].opcode == opcode) {
+            return &v850fake_inbound_table[i];
+        }
+    }
+    return NULL;
+}
+
+/* ---- Decoded payloads (data[] after the 4-byte header) ---- */
+
+/* HMI/0xef: audio source change result. */
+struct V850FakeInAudioSrcChange {
+    uint8_t playing;  /* 1 = speech source change playing (HMI event 0x174), else failed (0x173) */
+} QEMU_PACKED;
+
+/* HMI/0xe1: navigation dimming info. */
+struct V850FakeInNavDimming {
+    uint8_t night;    /* 0 = day, 1 = night */
+} QEMU_PACKED;
+
+/*
+ * HMI_AL unpacks every inbound frame with generated sequential readers: byte i of
+ * the frame is copied to the next struct field in order (FUN_001b5628 = 1 byte,
+ * 1b56a8 = 2 bytes, 1b5664 = N bytes, no endian swap), the first four being
+ * [src][dst][opcode][len]. So a payload is the concatenation of its fields below.
+ */
+
+/* SECURITY/0xbd: theft-lock state. 8 = unlocked/OK; anything else (incl. the all-zero
+ * payload) makes the HMI show a "Locked" screen. Other values map through FUN_0019d5b8
+ * to DP 0x35000000 (not decoded). */
+#define V850FAKE_SECURITY_UNLOCKED 8
+struct V850FakeInSecurityStatus {
+    uint8_t state;
+} QEMU_PACKED;
+
+/* HMI/0xec: calibration/status report; data[0] selects the layout. type 0x0a is the
+ * one HandleCalibrationMessage acts on (DP_ID_GLOBAL_BATTERY_DISCONNECTED_INT). */
+#define V850FAKE_CAL_TYPE_BATTERY 0x0a
+struct V850FakeInCalibrationStatus {
+    uint8_t type;                  /* 0x0a */
+    uint8_t unused[11];            /* unpacked into the struct but not used by the handler */
+    uint8_t battery_disconnected;  /* 0 = battery connected */
+    uint8_t spare;
+} QEMU_PACKED;                     /* 14 bytes */
+
+/* TUNER/0xb0: tuner status (tuner_module.cpp, FUN_001a006c). Field roles are from the
+ * handler's use of the unpacked struct; those not listed are copied but unused. */
+struct V850FakeInTunerStatus {
+    uint8_t mode;          /* 0 or 1 (local_b8): selects the DP update path */
+    uint8_t freq_bcd_hi;   /* frequency = BCD(hi)*100 + BCD(lo), e.g. FM 101.1 -> 0x10,0x11 */
+    uint8_t freq_bcd_lo;
+    uint8_t d3_4[2];
+    uint8_t d5, d6;
+    uint8_t d7;            /* -> DP 0x4c00001c/1d (list index) */
+    uint8_t d8;
+    uint8_t status;        /* switch(): 0 -> DP 0x19000027=1, 4 -> DP 0x19000003=d10, ... */
+    uint8_t d10;
+    uint8_t d11;           /* band/preset byte */
+    char    station_name[8]; /* "WXYZ    " style PS name; empty -> no name */
+    uint8_t d20_23[4];
+    uint8_t d24;
+    uint8_t add_10000;     /* ==1 adds 10000 to the decoded frequency (AM/other band) */
+    uint8_t d26, d27;
+} QEMU_PACKED;             /* 28 bytes */
+
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInAudioSrcChange) != 1);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInNavDimming) != 1);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInSecurityStatus) != 1);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInCalibrationStatus) != 14);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInTunerStatus) != 28);
+
+#endif /* V850FAKE_VOCAB_H */
