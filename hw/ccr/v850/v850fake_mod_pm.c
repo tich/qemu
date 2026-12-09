@@ -199,6 +199,7 @@ static bool pm_on_msg(struct V850FakeState *s, const V850FakeModule *self,
     } else {
         v850fake_log(self, m,
                      "wakeup-complete notify (level %u), no reply", level);
+        v850fake_hmi_pm_level(level);
     }
     return true;
 }

@@ -84,6 +84,7 @@ void v850fake_cal_set_last_category(struct V850FakeState *s, uint8_t category_id
 extern const V850FakeModule v850fake_mod_cal;
 extern const V850FakeModule v850fake_mod_pm;
 extern const V850FakeModule v850fake_mod_hmi;
+void v850fake_hmi_pm_level(unsigned level);
 extern const V850FakeModule v850fake_mod_aqa;
 extern const V850FakeModule v850fake_mod_aqa_play;
 
