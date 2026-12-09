@@ -205,6 +205,61 @@ struct V850FakeInNavDimming {
  */
 
 /*
+ * GM vehicle brand / variant id (EHMIVehicleBrandAnimationType in HMI_AL). One value, three
+ * consumers, recovered 2026-12-09:
+ *  - AQA config frame (V850 opcode 0x7e, data[13]; FUN_0007a428 fills it from the one-shot
+ *    0x11e1 value or ROM byte 0xfd010) -> AQA -> HMI_AL, logged as "vehicleBrand: %d".
+ *  - HMI_AL AQA_module.cpp GetBrandString (FUN_0010d4d4), a switch over the values below that
+ *    returns the brand's resource-path component (e.g. "/Volt").
+ *  - MM_AnimationServiceUnified static map (FUN_00107158, 91 entries) from this value to the
+ *    welcome clip /fs/resources/anim/welcome_*.so; values with no entry use welcome_Chevy_MyLink.
+ *    (Keys 49..56 are clip-only types: 50 Opel, 51 OPC, 52 Vauxhall, 53 VXR, 54..56 ECR Buick/GMC/
+ *    Chevy; 57+ are hybrid-bar and power-flow clips, not welcome animations.)
+ * 0xa/0xc/0x1a/0x1c all return the "/Volt" brand string; 0x1b/0x1d return "/Ampera".
+ */
+enum V850FakeVehicleBrand {
+    V850FAKE_BRAND_NONE            = 0,    /* default */
+    V850FAKE_BRAND_BUICK           = 1,    /* welcome_Buick_Intellink */
+    V850FAKE_BRAND_CADILLAC        = 2,    /* no clip entry -> welcome_Chevy_MyLink */
+    V850FAKE_BRAND_CHEVY           = 3,    /* welcome_Chevy_MyLink */
+    V850FAKE_BRAND_DAEWOO          = 4,
+    V850FAKE_BRAND_GMC             = 5,    /* welcome_GMC_Intellink */
+    V850FAKE_BRAND_HOLDEN          = 6,    /* welcome_Holden_Blue_MyLink */
+    V850FAKE_BRAND_HUMMER          = 7,
+    V850FAKE_BRAND_ISUZU           = 8,
+    V850FAKE_BRAND_OPEL_DAY        = 9,    /* welcome_OPEL */
+    V850FAKE_BRAND_VOLT_EU_LHD     = 10,   /* welcome_VoltEULHDrive */
+    V850FAKE_BRAND_SAAB            = 11,
+    V850FAKE_BRAND_VOLT_EU_RHD     = 12,   /* welcome_VoltEURHDrive */
+    V850FAKE_BRAND_SUZUKI          = 13,
+    V850FAKE_BRAND_VAUXHALL        = 14,   /* welcome_VAUXHALL */
+    V850FAKE_BRAND_HYBRID          = 15,
+    V850FAKE_BRAND_OPEL_PERFORMANCE_CENTER = 16,  /* welcome_OPC */
+    V850FAKE_BRAND_VAUXHALL_RACING_VXR     = 17,  /* welcome_VAUXHALL_VXR */
+    V850FAKE_BRAND_SAAB_HARMAN     = 18,
+    V850FAKE_BRAND_ECO_VEHICLE     = 19,
+    V850FAKE_BRAND_SAAB_BOSE       = 20,
+    V850FAKE_BRAND_SGM_BUICK       = 21,   /* welcome_SGM_BUICK */
+    V850FAKE_BRAND_TZONE           = 22,
+    V850FAKE_BRAND_GMC_DENALI      = 23,   /* welcome_GMC_Intellink */
+    V850FAKE_BRAND_OPEN_GSI        = 24,
+    V850FAKE_BRAND_ALPHEON         = 25,
+    V850FAKE_BRAND_VOLT_LHD        = 26,   /* welcome_ChevyVoltLHDrive (US 2013 Volt) */
+    V850FAKE_BRAND_AMPERA_LEFT     = 27,   /* welcome_ChevyAmperaLeft */
+    V850FAKE_BRAND_VOLT_RHD        = 28,   /* welcome_ChevyVoltRHDrive */
+    V850FAKE_BRAND_AMPERA_RIGHT    = 29,   /* welcome_ChevyAmperaRight */
+    V850FAKE_BRAND_BUICK_GS        = 30,   /* welcome_BuickGS */
+    V850FAKE_BRAND_RESERVED1       = 31,
+    V850FAKE_BRAND_GMC_BASE_T900   = 32,   /* welcome_GMC_Intellink */
+    V850FAKE_BRAND_GMC_DENALI_T900 = 33,   /* welcome_GMC_Intellink */
+    V850FAKE_BRAND_HOLDEN_SPORTS   = 34,   /* welcome_Holden_Sports_Red */
+    V850FAKE_BRAND_HOLDEN_PRESTIGE = 35,   /* welcome_Holden_Wreath_MyLink */
+    V850FAKE_BRAND_HOLDEN_HSV      = 36,   /* welcome_Holden_HSV_Red */
+    /* 37..48: Reserved2..Reserved13 */
+    V850FAKE_BRAND_BUICK_BAS_PLUS  = 49,   /* welcome_Buick_Intellink */
+};
+
+/*
  * SECURITY/0xbd: theft-lock state; the HMI draws a full-screen status page for it.
  * HandleSecurityMessage (FUN_0019d5e8) maps data[0]: 8 -> DP 0x1c00006e=1 (no DP 0x35000000),
  * everything else -> DP 0x1c00006e=0 and DP 0x35000000 = {2:0, 3:3, 4:3, 5:2, 6:2, 7:2,

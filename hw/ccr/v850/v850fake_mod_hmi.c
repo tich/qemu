@@ -143,20 +143,20 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
             /*
              * AQA config frame (V850 FUN_0007a428: src ladr 0x41, dst 0x40, opcode 0x7e), relayed by
              * SS_SCM_IPC as message 0x2410 to AQA_MID and handled by HandleAqaConfigNtf
-             * (FUN_001027fc). data[i] = msg[4 + i]: msg[7] brand, msg[0xb]/[0xc]/[0xd] the
+             * (FUN_001027fc). data[i] = msg[4 + i]: data[13] = V850FakeVehicleBrand (selects the welcome clip), msg[0xb]/[0xc]/[0xd] the
              * animation flags (all 1 = welcome animation will play -> AQA/Play/State 7),
              * the rest are the CAL constants read from the V850 image.
              */
             {
                 static const uint8_t aqa_cfg[17] = {
-                    0x00, 0x87, 0x0e, 0x00, 0x88, 0x00, 0x00, 0x01,
-                    0x01, 0x01, 0x00, 0xa2, 0x42, 0x02, 0x00, 0x00, 0x00,
+                    0x00, 0x87, 0x0e, 0x00, 0x88, 0x00, 0x14, 0x01,
+                    0x01, 0x01, 0x00, 0xa2, 0x42, V850FAKE_BRAND_VOLT_LHD, 0x00, 0x00, 0x00,
                 };
 
                 /* audio-cue request (opcode 0x77): data[0] = cue id (2 welcome, 3 crank, 4 run,
                  * 5 goodbye, 7 green), data[1] = 1 (play request) */
-                static const uint8_t aqa_cue[2] = { 2, 1 };
-                static const uint8_t aqa_anim[2] = { 0, 1 };
+                static const uint8_t aqa_cue[4] = { 2, 1, 0, 0 };
+                static const uint8_t aqa_anim[5] = { 1, 1, 0, 0, 0 };
 
                 hmi_script_add(0x41, V850FAKE_QNX_AQA, 0x7e, aqa_cfg, sizeof(aqa_cfg));
                 hmi_script_add(0x41, V850FAKE_QNX_AQA, 0x77, aqa_cue, sizeof(aqa_cue));
