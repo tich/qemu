@@ -4,7 +4,7 @@
  * Attach: a chardev with id "v850in" (e.g. -chardev socket,id=v850in,path=...,server=on,
  * wait=off) is looked up when the device is created (v850fake_create()); without it nothing
  * happens.  A socket chardev serves one client at a time, so clients should connect, send
- * their lines, read the replies and disconnect again (panel/panel.py does this per request).
+ * their lines, read the replies and disconnect again.
  *
  * Protocol: one command per line, one reply line per command ("ok ..." or "err ..."),
  * except `help` and `list`, which end with a line "end".
