@@ -85,6 +85,8 @@ extern const V850FakeModule v850fake_mod_cal;
 extern const V850FakeModule v850fake_mod_pm;
 extern const V850FakeModule v850fake_mod_hmi;
 void v850fake_hmi_pm_level(unsigned level);
+void v850fake_pm_power(bool on);     /* SHUTDOWN_REQ (screen-off view) / wakeup (v850fake_mod_pm.c) */
+void v850fake_hmi_power_key(void);   /* power key pressed (see v850fake_mod_hmi.c) */
 extern const V850FakeModule v850fake_mod_aqa;
 extern const V850FakeModule v850fake_mod_aqa_play;
 

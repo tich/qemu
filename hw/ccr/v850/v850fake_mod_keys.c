@@ -236,6 +236,9 @@ static bool push_key(uint8_t dev, uint8_t code, uint8_t state)
 
     qemu_log_mask(LOG_UNIMP, "v850fake: keys: dev %u code 0x%02x (GUI %u) state %u\n",
                   dev, code, v850fake_key_gui_id(code), state);
+    if (code == V850FAKE_KEY_POWER && state == V850FAKE_KEYSTATE_DOWN) {
+        v850fake_hmi_power_key();   /* HMI_AL sends no TogglePower while the radio is off */
+    }
     return out_push(V850FAKE_IN_HMI_KEY_STATUS, &k, sizeof(k));
 }
 

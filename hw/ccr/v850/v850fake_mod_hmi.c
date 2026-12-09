@@ -29,7 +29,7 @@
  * silently drops the tail (found 2026-12-08: the last four of ~20 were lost). The script is
  * queued here and drained one message per idle link slot by hmi_on_idle().
  */
-#define HMI_SCRIPT_MAX 40
+#define HMI_SCRIPT_MAX 64
 static struct HmiScriptEntry {
     uint8_t src, dst, op, len;
     uint32_t at_ms;             /* earliest send time after the first script entry went out */
@@ -73,6 +73,33 @@ static void hmi_on_idle(struct V850FakeState *s, const V850FakeModule *self)
         hmi_script_pos++;
 
         v850fake_send(s, self, e->src, e->dst, e->op, e->data, e->len);
+    }
+}
+
+/*
+ * Power key (VOL/PWR push = GUI key 2 = TogglePower).  HMI_AL answers a short press with the
+ * 0xfe blob `00 [class] 01` (data[2] = function code 1 = TogglePower) but only while an audio
+ * source is active (with DP 0x1c0000f0 == 0x15 "none" it sends nothing).  The real V850 turns
+ * that into a mode-manager audio-mode frame `12 52 55 02 [mode][state]`: mode 0 = off -> DP
+ * 0x1c0000f0 = 0x15, which makes the GUI show the "radio off" view (Volt background, date and
+ * time); mode 2 = FM -> back to the radio.  So: OFF is triggered by the blob, ON by the key
+ * itself (v850fake_hmi_power_key, called from the key injector on the power key's press).
+ */
+static bool hmi_powered = true;
+
+static void hmi_queue_mode(uint8_t mode, uint8_t state)
+{
+    const uint8_t d[2] = { mode, state };
+
+    hmi_script_add(V850FAKE_MOD_UNK12, V850FAKE_QNX_HMI_A, 0x55, d, sizeof(d));
+}
+
+void v850fake_hmi_power_key(void)
+{
+    if (!hmi_powered) {
+        hmi_powered = true;
+        qemu_log("v850fake: power key while off: audio mode FM (radio on)\n");
+        hmi_queue_mode(2, 2);
     }
 }
 
@@ -264,6 +291,11 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
                      " %02x %02x..., no reply expected", m->data_len,
                      m->data[0], m->data[1], m->data[2], m->data[3],
                      m->data[4], m->data[5]);
+        if (m->data[2] == 0x01 && hmi_powered) {          /* TogglePower while on */
+            hmi_powered = false;
+            qemu_log("v850fake: TogglePower: audio mode off (radio off view)\n");
+            hmi_queue_mode(0, 0);
+        }
         {
             static bool aqa_queued;
 

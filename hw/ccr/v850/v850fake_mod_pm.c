@@ -135,9 +135,37 @@ static const char *pm_sysmgr_module_name(uint8_t id)
     return "unknown module";
 }
 
+static struct V850FakeState *pm_state;   /* for v850fake_pm_power(), set on the first PM message */
+
+/*
+ * Screen-off / screen-on (VOL/PWR). Real V850: FUN_00049d98 sends IPC_OPC_SHUTDOWN_REQ (0x90, no
+ * data) on ignition off -> SS_PowerManager publishes PwrMgr/Power/LevelS -> HMI_AL
+ * OnPowerLevelShutdown -> DP 0x1c000127 = 0 (the Volt-background + clock page). A new 0x37 wakeup
+ * message publishes Level1 -> DP 0x1c000127 = 2 (normal HMI). Never send anything leading to LevelE.
+ * NOT used for the VOL/PWR key: tested 2026-12-09, SHUTDOWN_REQ makes HMI_AL run HMI_Shutdown (black
+ * screen) and a later 0x37 does not bring the HMI back. Kept for ignition-off experiments.
+ */
+void v850fake_pm_power(bool on)
+{
+    static const uint8_t wake[5] = {
+        V850FAKE_PM_WAKEUP_LEVEL, V850FAKE_PM_WAKEUP_COLD, V850FAKE_PM_WAKEUP_ACC_ON, 0,
+        V850FAKE_PM_WAKEUP_RESET,
+    };
+
+    if (!pm_state) {
+        return;
+    }
+    if (on) {
+        v850fake_send(pm_state, &v850fake_mod_pm, 0x05, 0x03, V850FAKE_PM_OPC_WAKEUP, wake, sizeof(wake));
+    } else {
+        v850fake_send(pm_state, &v850fake_mod_pm, 0x05, 0x03, 0x90, NULL, 0);
+    }
+}
+
 static bool pm_on_msg(struct V850FakeState *s, const V850FakeModule *self,
                       const V850Msg *m)
 {
+    pm_state = s;
     uint8_t level;
 
     /*
