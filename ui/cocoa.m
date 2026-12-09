@@ -508,6 +508,12 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
         [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
         [[self window] center];
+    } else if (getenv("CCR_WINDOW_SCALE")) {
+        /* CCR: open (and keep) the window at N x the console size, N from CCR_WINDOW_SCALE */
+        CGFloat k = atof(getenv("CCR_WINDOW_SCALE"));
+        CGFloat f = [[self window] backingScaleFactor];
+
+        [[self window] setContentSize:NSMakeSize(screen.width * k / f, screen.height * k / f)];
     } else {
         [[self window] setContentSize:[self fixAspectRatio:[self frame].size]];
     }
