@@ -2,11 +2,15 @@
  * GLES2 host renderer (macOS: CGL offscreen core-profile context).
  * See gles_wire.h for the interface this implements.
  *
- * Guest GLES2 is executed against a host OpenGL 3.2 core context rendering
- * into an offscreen FBO that plays the role of the EGL window surface.
+ * Guest GLES2 is executed against host OpenGL 3.2 core contexts rendering
+ * into offscreen FBOs that play the role of the EGL window surface.  There is
+ * one (unshared) CGL context + default FBO + VAO per guest client (pid), so
+ * GL object names are isolated per client.  Contexts are created lazily on a
+ * client's first command and never freed.
  */
 #include "qemu/osdep.h"
 #include "qemu/thread.h"
+#include "qemu/log.h"
 #include "gles_wire.h"
 
 #ifdef __APPLE__
@@ -14,81 +18,126 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 
-static QemuMutex gh_lock;
-static bool gh_lock_inited;
-static CGLContextObj gh_ctx;
-static bool gh_failed;
-static GLuint gh_fbo, gh_color, gh_depth, gh_vao;
-static uint32_t gh_w = 800, gh_h = 480;
-static uint32_t gh_frames;
-static uint8_t *gh_snap;        /* latest presented frame, RGBA top-down */
-static uint32_t gh_snap_w, gh_snap_h, gh_snap_seq;
+typedef struct GhClient {
+    uint32_t id;
+    CGLContextObj ctx;
+    bool failed;
+    GLuint fbo, color, depth, vao;
+    uint32_t w, h;
+    uint32_t frames;
+    GLuint tmp_vbo[16], tmp_ebo, app_vbo, app_ebo;
+    uint8_t *snap;              /* latest presented frame, RGBA top-down */
+    uint32_t snap_w, snap_h, snap_seq;
+    uint32_t nsnaps;
+} GhClient;
 
-static bool gh_make_fbo(void)
+static QemuMutex gh_lock;
+static GOnce gh_once = G_ONCE_INIT;
+static GPtrArray *gh_clients;   /* GhClient*, in order of first sight */
+static GhClient *gh_last;       /* lookup cache */
+static CGLPixelFormatObj gh_pf;
+static bool gh_pf_failed;
+static uint32_t gh_global_seq;  /* bumped whenever any snapshot slot changes */
+static int gh_trace = -1;
+
+static gpointer gh_init_once(gpointer unused)
 {
-    if (gh_fbo) {
-        glDeleteFramebuffers(1, &gh_fbo);
-        glDeleteTextures(1, &gh_color);
-        glDeleteRenderbuffers(1, &gh_depth);
+    qemu_mutex_init(&gh_lock);
+    gh_clients = g_ptr_array_new();
+    gh_trace = g_getenv("CCR_GLES_TRACE") &&
+               g_getenv("CCR_GLES_TRACE")[0] == '1';
+    return NULL;
+}
+
+#define GH_TRACE(...) do { if (gh_trace > 0) qemu_log("gles_host: " __VA_ARGS__); } while (0)
+
+static bool gh_make_fbo(GhClient *c)
+{
+    if (c->fbo) {
+        glDeleteFramebuffers(1, &c->fbo);
+        glDeleteTextures(1, &c->color);
+        glDeleteRenderbuffers(1, &c->depth);
     }
-    glGenFramebuffers(1, &gh_fbo);
-    glGenTextures(1, &gh_color);
-    glGenRenderbuffers(1, &gh_depth);
-    glBindTexture(GL_TEXTURE_2D, gh_color);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gh_w, gh_h, 0, GL_RGBA,
+    glGenFramebuffers(1, &c->fbo);
+    glGenTextures(1, &c->color);
+    glGenRenderbuffers(1, &c->depth);
+    glBindTexture(GL_TEXTURE_2D, c->color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->w, c->h, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, NULL);
-    glBindRenderbuffer(GL_RENDERBUFFER, gh_depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, gh_w, gh_h);
-    glBindFramebuffer(GL_FRAMEBUFFER, gh_fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, c->depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, c->w, c->h);
+    glBindFramebuffer(GL_FRAMEBUFFER, c->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, gh_color, 0);
+                           GL_TEXTURE_2D, c->color, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-                              GL_RENDERBUFFER, gh_depth);
+                              GL_RENDERBUFFER, c->depth);
     return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
-static bool gh_ensure(void)
+/* Find or lazily create the client; leaves its context current.  Lock held. */
+static GhClient *gh_client(uint32_t id)
 {
-    CGLPixelFormatAttribute attrs[] = {
-        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
-        kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
-        kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8,
-        kCGLPFADepthSize, (CGLPixelFormatAttribute)24,
-        kCGLPFAStencilSize, (CGLPixelFormatAttribute)8,
-        (CGLPixelFormatAttribute)0
-    };
-    CGLPixelFormatObj pf;
-    GLint npf;
+    GhClient *c = NULL;
+    guint i;
 
-    if (!gh_lock_inited) {
-        qemu_mutex_init(&gh_lock);
-        gh_lock_inited = true;
+    if (gh_last && gh_last->id == id) {
+        c = gh_last;
+    } else {
+        for (i = 0; i < gh_clients->len; i++) {
+            GhClient *t = g_ptr_array_index(gh_clients, i);
+            if (t->id == id) {
+                c = t;
+                break;
+            }
+        }
     }
-    if (gh_failed) {
-        return false;
+    if (!c) {
+        CGLPixelFormatAttribute attrs[] = {
+            kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
+            kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
+            kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8,
+            kCGLPFADepthSize, (CGLPixelFormatAttribute)24,
+            kCGLPFAStencilSize, (CGLPixelFormatAttribute)8,
+            (CGLPixelFormatAttribute)0
+        };
+        GLint npf;
+
+        c = g_new0(GhClient, 1);
+        c->id = id;
+        c->w = 800;
+        c->h = 480;
+        g_ptr_array_add(gh_clients, c);
+        if (!gh_pf && !gh_pf_failed &&
+            (CGLChoosePixelFormat(attrs, &gh_pf, &npf) != kCGLNoError || !gh_pf)) {
+            gh_pf_failed = true;
+        }
+        if (gh_pf_failed ||
+            CGLCreateContext(gh_pf, NULL, &c->ctx) != kCGLNoError) {
+            fprintf(stderr, "gles_host: client %#x: cannot create CGL context\n", id);
+            c->failed = true;
+        } else {
+            CGLSetCurrentContext(c->ctx);
+            glGenVertexArrays(1, &c->vao);
+            glBindVertexArray(c->vao);
+            if (!gh_make_fbo(c)) {
+                fprintf(stderr, "gles_host: client %#x: default FBO incomplete\n", id);
+                c->failed = true;
+            } else {
+                fprintf(stderr, "gles_host: client %#x ready (%s / %s)\n", id,
+                        glGetString(GL_RENDERER), glGetString(GL_VERSION));
+                GH_TRACE("client %#x: context created (%u total)\n", id,
+                         gh_clients->len);
+            }
+        }
     }
-    if (gh_ctx) {
-        CGLSetCurrentContext(gh_ctx);
-        return true;
+    gh_last = c;
+    if (c->failed) {
+        return NULL;
     }
-    if (CGLChoosePixelFormat(attrs, &pf, &npf) != kCGLNoError || !pf ||
-        CGLCreateContext(pf, NULL, &gh_ctx) != kCGLNoError) {
-        fprintf(stderr, "gles_host: cannot create CGL context\n");
-        gh_failed = true;
-        return false;
+    if (CGLGetCurrentContext() != c->ctx) {   /* switch only on change */
+        CGLSetCurrentContext(c->ctx);
     }
-    CGLDestroyPixelFormat(pf);
-    CGLSetCurrentContext(gh_ctx);
-    glGenVertexArrays(1, &gh_vao);
-    glBindVertexArray(gh_vao);
-    if (!gh_make_fbo()) {
-        fprintf(stderr, "gles_host: default FBO incomplete\n");
-        gh_failed = true;
-        return false;
-    }
-    fprintf(stderr, "gles_host: ready (%s / %s)\n", glGetString(GL_RENDERER),
-            glGetString(GL_VERSION));
-    return true;
+    return c;
 }
 
 static float gh_f(uint32_t bits)
@@ -98,16 +147,16 @@ static float gh_f(uint32_t bits)
     return f;
 }
 
-static void gh_read_default(uint8_t *dst)
+static void gh_read_default(GhClient *c, uint8_t *dst)
 {
     uint32_t y;
-    uint8_t *tmp = g_malloc(gh_w * gh_h * 4);
+    uint8_t *tmp = g_malloc(c->w * c->h * 4);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, gh_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, c->fbo);
     glFinish();
-    glReadPixels(0, 0, gh_w, gh_h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-    for (y = 0; y < gh_h; y++) {          /* GL is bottom-up; emit top-down */
-        memcpy(dst + y * gh_w * 4, tmp + (gh_h - 1 - y) * gh_w * 4, gh_w * 4);
+    glReadPixels(0, 0, c->w, c->h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+    for (y = 0; y < c->h; y++) {          /* GL is bottom-up; emit top-down */
+        memcpy(dst + y * c->w * 4, tmp + (c->h - 1 - y) * c->w * 4, c->w * 4);
     }
     g_free(tmp);
 }
@@ -159,21 +208,19 @@ static GLenum gh_ifmt(uint32_t fmt, uint32_t type, GLenum *pfmt, const GLint **s
     }
 }
 
-static GLuint gh_tmp_vbo[16], gh_tmp_ebo, gh_app_vbo, gh_app_ebo;
-
 /*
  * Upload the client-memory vertex attributes of one draw (one buffer per
  * attribute index, so attributes don't overwrite each other); returns the
  * number of blob bytes consumed.
  */
-static size_t gh_setup_client_attrs(const uint8_t *p, size_t len, unsigned n)
+static size_t gh_setup_client_attrs(GhClient *c, const uint8_t *p, size_t len, unsigned n)
 {
     size_t off = 0;
     unsigned i;
 
-    if (!gh_tmp_ebo) {
-        glGenBuffers(16, gh_tmp_vbo);
-        glGenBuffers(1, &gh_tmp_ebo);
+    if (!c->tmp_ebo) {
+        glGenBuffers(16, c->tmp_vbo);
+        glGenBuffers(1, &c->tmp_ebo);
     }
     for (i = 0; i < n && off + sizeof(GlhClientAttr) <= len; i++) {
         GlhClientAttr h;
@@ -185,16 +232,16 @@ static size_t gh_setup_client_attrs(const uint8_t *p, size_t len, unsigned n)
         if (off + dl > len || h.index >= 16) {
             break;
         }
-        glBindBuffer(GL_ARRAY_BUFFER, gh_tmp_vbo[h.index]);
+        glBindBuffer(GL_ARRAY_BUFFER, c->tmp_vbo[h.index]);
         glBufferData(GL_ARRAY_BUFFER, h.len, p + off, GL_STREAM_DRAW);
         glVertexAttribPointer(h.index, h.size, h.type, h.normalized, h.stride, NULL);
         off += dl;
     }
-    glBindBuffer(GL_ARRAY_BUFFER, gh_app_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, c->app_vbo);
     return off;
 }
 
-int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
+int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
                    const void *in, size_t in_len,
                    void *out, size_t out_cap, uint32_t *ret)
 {
@@ -205,9 +252,9 @@ int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
     if (ret) {
         *ret = 0;
     }
-    if (!gh_ensure()) {
-        return -1;
-    }
+    GhClient *c;
+
+    g_once(&gh_once, gh_init_once, NULL);
     if (!a) {
         a = zero;
     } else if (na < GLH_MAX_ARGS) {
@@ -218,31 +265,47 @@ int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
         a = t;
     }
     qemu_mutex_lock(&gh_lock);
-    CGLSetCurrentContext(gh_ctx);
+    c = gh_client(client);
+    if (!c) {
+        qemu_mutex_unlock(&gh_lock);
+        return -1;
+    }
     switch (op) {
     case GLH_NOP:
         break;
     case GLH_INIT:
-        if (a[0] && a[1] && (a[0] != gh_w || a[1] != gh_h)) {
-            gh_w = a[0];
-            gh_h = a[1];
-            gh_make_fbo();
+        /* a0=width a1=height: (re)create THIS client's default framebuffer */
+        if (a[0] && a[1] && (a[0] != c->w || a[1] != c->h)) {
+            c->w = a[0];
+            c->h = a[1];
+            if (!gh_make_fbo(c)) {
+                fprintf(stderr, "gles_host: client %#x: default FBO incomplete\n",
+                        client);
+            }
         }
+        GH_TRACE("client %#x: GLH_INIT %ux%u (now %ux%u)\n", client, a[0], a[1],
+                 c->w, c->h);
         break;
     case GLH_SNAPSHOT:
-        g_free(gh_snap);
-        gh_snap = g_malloc((size_t)gh_w * gh_h * 4);
-        gh_read_default(gh_snap);
-        gh_snap_w = gh_w;
-        gh_snap_h = gh_h;
-        gh_snap_seq++;
+        g_free(c->snap);
+        c->snap = g_malloc((size_t)c->w * c->h * 4);
+        gh_read_default(c, c->snap);
+        c->snap_w = c->w;
+        c->snap_h = c->h;
+        c->snap_seq++;
+        gh_global_seq++;
+        c->nsnaps++;
+        if (!(c->nsnaps % 60)) {
+            GH_TRACE("client %#x: %u snapshots (%ux%u)\n", client, c->nsnaps,
+                     c->w, c->h);
+        }
         break;
     case GLH_PRESENT:
-        if (out && out_cap >= (size_t)gh_w * gh_h * 4) {
-            gh_read_default(out);
+        if (out && out_cap >= (size_t)c->w * c->h * 4) {
+            gh_read_default(c, out);
         }
-        r = gh_w | (gh_h << 16);
-        gh_frames++;
+        r = c->w | (c->h << 16);
+        c->frames++;
         break;
     case GLH_CLEAR_COLOR:
         glClearColor(gh_f(a[0]), gh_f(a[1]), gh_f(a[2]), gh_f(a[3]));
@@ -402,9 +465,9 @@ int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
     case GLH_BIND_BUFFER:
         glBindBuffer(a[0], a[1]);
         if (a[0] == GL_ARRAY_BUFFER) {
-            gh_app_vbo = a[1];
+            c->app_vbo = a[1];
         } else if (a[0] == GL_ELEMENT_ARRAY_BUFFER) {
-            gh_app_ebo = a[1];
+            c->app_ebo = a[1];
         }
         break;
     case GLH_BUFFER_DATA:
@@ -426,23 +489,23 @@ int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
                               (const void *)(uintptr_t)a[5]);
         break;
     case GLH_DRAW_ARRAYS:
-        gh_setup_client_attrs(in, in_len, a[3]);
+        gh_setup_client_attrs(c, in, in_len, a[3]);
         glDrawArrays(a[0], a[1], a[2]);
-        glBindBuffer(GL_ARRAY_BUFFER, gh_app_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, c->app_vbo);
         break;
     case GLH_DRAW_ELEMENTS: {
-        size_t used = gh_setup_client_attrs(in, in_len, a[5]);
+        size_t used = gh_setup_client_attrs(c, in, in_len, a[5]);
 
         if (a[3]) {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gh_tmp_ebo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->tmp_ebo);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, a[6],
                          (const uint8_t *)in + used, GL_STREAM_DRAW);
             glDrawElements(a[0], a[1], a[2], NULL);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gh_app_ebo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->app_ebo);
         } else {
             glDrawElements(a[0], a[1], a[2], (const void *)(uintptr_t)a[4]);
         }
-        glBindBuffer(GL_ARRAY_BUFFER, gh_app_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, c->app_vbo);
         break;
     }
     case GLH_GEN_TEXTURES:
@@ -504,7 +567,7 @@ int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
         }
         break;
     case GLH_BIND_FRAMEBUFFER:
-        glBindFramebuffer(a[0], a[1] ? a[1] : gh_fbo);
+        glBindFramebuffer(a[0], a[1] ? a[1] : c->fbo);
         break;
     case GLH_BIND_RENDERBUFFER:
         glBindRenderbuffer(a[0], a[1]);
@@ -538,27 +601,77 @@ int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
 }
 
 
+/*
+ * Compose the displayed frame from all clients' latest snapshots.
+ *
+ * ORDER POLICY (isolated here so it is easy to replace): layers are stacked
+ * in order of client first-seen (first = bottom).  The bottom layer is the
+ * first client that has a snapshot; its alpha is forced to 0xff.  Later
+ * layers are alpha-over blended (straight alpha, snapshot RGBA) on top;
+ * layers whose size differs from the bottom layer are skipped.
+ * Lock held.  Returns bytes written (0 if dst too small / no layers).
+ */
+static size_t gh_compose(uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h)
+{
+    GhClient *base = NULL;
+    size_t n, i;
+    guint k;
+
+    for (k = 0; k < gh_clients->len; k++) {
+        GhClient *c = g_ptr_array_index(gh_clients, k);
+        if (c->snap) {
+            base = c;
+            break;
+        }
+    }
+    if (!base) {
+        return 0;
+    }
+    n = (size_t)base->snap_w * base->snap_h * 4;
+    if (cap < n) {
+        return 0;
+    }
+    for (i = 0; i < n; i += 4) {
+        dst[i + 0] = base->snap[i + 2];     /* B */
+        dst[i + 1] = base->snap[i + 1];     /* G */
+        dst[i + 2] = base->snap[i + 0];     /* R */
+        dst[i + 3] = 0xff;
+    }
+    for (k = 0; k < gh_clients->len; k++) {
+        GhClient *c = g_ptr_array_index(gh_clients, k);
+
+        if (c == base || !c->snap || c->snap_w != base->snap_w ||
+            c->snap_h != base->snap_h) {
+            continue;
+        }
+        for (i = 0; i < n; i += 4) {
+            unsigned al = c->snap[i + 3], ia = 255 - al;
+
+            if (al == 0) {
+                continue;
+            }
+            dst[i + 0] = (c->snap[i + 2] * al + dst[i + 0] * ia + 127) / 255;
+            dst[i + 1] = (c->snap[i + 1] * al + dst[i + 1] * ia + 127) / 255;
+            dst[i + 2] = (c->snap[i + 0] * al + dst[i + 2] * ia + 127) / 255;
+        }
+    }
+    *w = base->snap_w;
+    *h = base->snap_h;
+    return n;
+}
+
 size_t gles_host_take_frame(uint32_t *last_seq, uint8_t *dst, size_t cap,
                             uint32_t *w, uint32_t *h)
 {
-    size_t n = 0, i;
+    size_t n = 0;
 
-    if (!gh_lock_inited) {
-        return 0;
-    }
+    g_once(&gh_once, gh_init_once, NULL);
     qemu_mutex_lock(&gh_lock);
-    if (gh_snap && gh_snap_seq != *last_seq &&
-        cap >= (size_t)gh_snap_w * gh_snap_h * 4) {
-        n = (size_t)gh_snap_w * gh_snap_h * 4;
-        for (i = 0; i < n; i += 4) {
-            dst[i + 0] = gh_snap[i + 2];    /* B */
-            dst[i + 1] = gh_snap[i + 1];    /* G */
-            dst[i + 2] = gh_snap[i + 0];    /* R */
-            dst[i + 3] = 0xff;
+    if (gh_global_seq != *last_seq) {
+        n = gh_compose(dst, cap, w, h);
+        if (n) {
+            *last_seq = gh_global_seq;
         }
-        *w = gh_snap_w;
-        *h = gh_snap_h;
-        *last_seq = gh_snap_seq;
     }
     qemu_mutex_unlock(&gh_lock);
     return n;
@@ -566,7 +679,7 @@ size_t gles_host_take_frame(uint32_t *last_seq, uint8_t *dst, size_t cap,
 
 #else /* !__APPLE__ */
 
-int gles_host_exec(uint32_t op, const uint32_t *a, unsigned na,
+int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
                    const void *in, size_t in_len,
                    void *out, size_t out_cap, uint32_t *ret)
 {

@@ -97,11 +97,12 @@ typedef struct GlhClientAttr {
 } GlhClientAttr;
 
 /*
- * Execute one call.  Returns 0 on success, nonzero if the opcode is unknown
+ * Execute one call on behalf of guest client `client` (pid; each client has
+ * its own GL context/object namespace/default framebuffer).  Returns 0 on success, nonzero if the opcode is unknown
  * or the host renderer is unavailable.  *ret receives the call's return
  * value (GL return values, new object names, ...).
  */
-int gles_host_exec(uint32_t op, const uint32_t *args, unsigned nargs,
+int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *args, unsigned nargs,
                    const void *in, size_t in_len,
                    void *out, size_t out_cap, uint32_t *ret);
 

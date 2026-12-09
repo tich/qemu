@@ -23,7 +23,6 @@
 
 #include "translate.h"
 #ifndef CONFIG_USER_ONLY
-#include "hw/ccr/gles/gles_hook.h"
 #endif
 #include "translate-a32.h"
 #define TCG_ADDRESS_BITS 32
@@ -6642,18 +6641,6 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     dc->pc_curr = pc;
     insn = arm_ldl_code(env, &dc->base, pc, dc->sctlr_b);
     dc->insn = insn;
-#ifndef CONFIG_USER_ONLY
-    if (gles_hook_match(pc, insn)) {
-        /* TEMP: guest-call HLE hook (see gles_hook.c) */
-        TCGv_i32 hh = tcg_temp_new_i32();
-        TCGLabel *skip = gen_new_label();
-
-        gen_helper_gles_hook(hh, tcg_env, tcg_constant_i32(pc));
-        tcg_gen_brcondi_i32(TCG_COND_EQ, hh, 0, skip);
-        tcg_gen_lookup_and_goto_ptr();
-        gen_set_label(skip);
-    }
-#endif
     dc->base.pc_next = pc + 4;
     disas_arm_insn(dc, insn);
 

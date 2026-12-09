@@ -92,8 +92,7 @@ static void ccr_gles_run(CcrGlesState *s, hwaddr base)
         out_len = cmd.out_cap;
     }
 
-    /* TODO(per-client contexts): pass cmd.client to the host renderer. */
-    if (gles_host_exec(cmd.op, cmd.args, cmd.nargs, in, cmd.in_len,
+    if (gles_host_exec(cmd.client, cmd.op, cmd.args, cmd.nargs, in, cmd.in_len,
                        out, out_len, &ret) != 0) {
         status = CCR_GLES_ST_EXEC_FAIL;
     }

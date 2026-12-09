@@ -1,519 +1,418 @@
 /*
- * libEGL.so.1 replacement for the emulated CCR head unit.
+ * libEGL.so.1 PASS-THROUGH WRAPPER for the emulated CCR head unit.
  *
- * A minimal fake EGL 1.4: one display, one config (RGBA8888, D24S8,
- * window+pbuffer, ES2), a small pool of window surfaces whose size is
- * reported by eglQuerySurface (default 800x480, override with
- * CCR_EGL_WIDTH / CCR_EGL_HEIGHT).  Nothing is rendered here: all drawing goes
- * through libGLESv2.so.1 to the ccr-gles device.  The native window handed
- * to eglCreateWindowSurface (a KD window) is ignored.
+ * The vendor libEGL.so.1 must keep running: it creates the io-winmgr window
+ * (via libKD/libiow) that makes the guest bring up the display.  This library
+ * has the same SONAME and exports every egl* symbol of the vendor library; the
+ * original library is installed next to it under the file name libEGLv.so.1
+ * with a patched SONAME (see patch_vendor_egl.py) and is dlopen()ed lazily.
+ * Every egl* call is forwarded to the vendor function (dlsym, cached), with
+ * these additions that connect the process to the ccr-gles host renderer:
  *
- *  - eglMakeCurrent(ctx, window surface) -> GLH_INIT (host default fb size)
- *  - eglSwapBuffers on the current window surface of a process that has a
- *    current context -> GLH_SNAPSHOT (latch the frame for the display)
- *    plus a ~16 ms sleep standing in for vsync (CCR_EGL_SWAP_MS)
- *  - processes that never make a context current (e.g. MM_AnimationService)
- *    never touch the host framebuffer.
+ *  - eglCreateWindowSurface: after the vendor call succeeds, query the surface
+ *    size (vendor eglQuerySurface, fallback 800x480) and send GLH_INIT(w,h) so
+ *    the host's per-client default framebuffer matches (only when the size
+ *    changed since the last INIT of this process).
+ *  - eglSwapBuffers: after the vendor call returns, send GLH_SNAPSHOT (latch
+ *    this process's frame) for window surfaces.
+ *  - eglGetProcAddress("gl*"): our libGLESv2's function (never the vendor GL);
+ *    NULL for names we do not provide (e.g. program-binary extensions).
+ *    Other names are forwarded.
+ *  - the vendor's exported data symbols _gles1_fntbl/_gles1_cm_fntbl/
+ *    _gles2_fntbl/_vg_fntbl (imported by the vendor libGLESv1_CM/libGLESv1_CL/
+ *    libOpenVG) are exported here too and synced from the vendor copy.
+ *
+ * The wrapper is NOT linked against libGLESv2: the transport entry points
+ * (__ccr_gles_exec/__ccr_gles_lookup) are found at run time via
+ * dlsym(RTLD_DEFAULT), so processes that never load libGLESv2 (e.g. the ones
+ * that only query configs) never send anything to the device.
+ *
+ * Internal vendor symbols (__khr*, __egl*, _egl_fntbl, ...) are deliberately NOT
+ * exported: the vendor library references them only itself and must bind them to
+ * its own copy.  Public egl* functions are never called through the PLT by the
+ * vendor library (checked on its relocation table), so there is no recursion.
  */
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "../gles_wire.h"
-#include "ccr_gles_guest.h"
 
-#define EXPORT CCR_EXPORT
+#define EXPORT __attribute__((visibility("default")))
 typedef int32_t EGLint;
 typedef uint32_t EGLBoolean, EGLenum;
 typedef void *EGLDisplay, *EGLConfig, *EGLSurface, *EGLContext, *EGLNativeDisplayType,
     *EGLNativeWindowType, *EGLNativePixmapType, *EGLClientBuffer;
+typedef void (*FnPtr)(void);
 
-#define EGL_TRUE 1
 #define EGL_FALSE 0
-#define EGL_NONE 0x3038
-
-#define EGL_SUCCESS 0x3000
 #define EGL_NOT_INITIALIZED 0x3001
-#define EGL_BAD_ACCESS 0x3002
-#define EGL_BAD_ALLOC 0x3003
-#define EGL_BAD_ATTRIBUTE 0x3004
-#define EGL_BAD_CONFIG 0x3005
-#define EGL_BAD_CONTEXT 0x3006
-#define EGL_BAD_CURRENT_SURFACE 0x3007
-#define EGL_BAD_DISPLAY 0x3008
-#define EGL_BAD_MATCH 0x3009
-#define EGL_BAD_NATIVE_PIXMAP 0x300A
-#define EGL_BAD_NATIVE_WINDOW 0x300B
-#define EGL_BAD_PARAMETER 0x300C
-#define EGL_BAD_SURFACE 0x300D
-
-#define EGL_VENDOR 0x3053
-#define EGL_VERSION 0x3054
-#define EGL_EXTENSIONS 0x3055
-#define EGL_CLIENT_APIS 0x308D
-#define EGL_OPENGL_ES_API 0x30A0
-#define EGL_WIDTH 0x3057
 #define EGL_HEIGHT 0x3056
-#define EGL_RENDER_BUFFER 0x3086
-#define EGL_BACK_BUFFER 0x3084
-#define EGL_SWAP_BEHAVIOR 0x3093
-#define EGL_BUFFER_DESTROYED 0x3095
-#define EGL_HORIZONTAL_RESOLUTION 0x3090
-#define EGL_VERTICAL_RESOLUTION 0x3091
-#define EGL_PIXEL_ASPECT_RATIO 0x3092
-#define EGL_LARGEST_PBUFFER 0x3058
-#define EGL_CONFIG_ID 0x3028
-#define EGL_CONTEXT_CLIENT_TYPE 0x3097
-#define EGL_CONTEXT_CLIENT_VERSION 0x3098
+#define EGL_WIDTH 0x3057
 
-#define DPY ((EGLDisplay)&g_dpy_tag)
-#define CFG ((EGLConfig)1)
-static char g_dpy_tag;
+/* The renamed vendor copy (SONAME patched by patch_vendor_egl.py). */
+#define VENDOR_FILE "libEGLv.so.1"
 
-typedef struct {
-    int used, window;
-    EGLint w, h;
-} Surf;
-#define NSURF 8
-#define NCTX 8
-static Surf g_surf[NSURF];
-static char g_ctx_used[NCTX];
-static EGLint g_err = EGL_SUCCESS;
-static int g_init;
-static EGLenum g_api = EGL_OPENGL_ES_API;
-static EGLContext g_cur_ctx;
-static EGLSurface g_cur_draw;
+/* ------------------------------------------------------------------ debug log */
+static void dlog(const char *fmt, ...)
+{
+    static int mode = -1;       /* 0 off, 1 stderr, 2 file */
+    static const char *path;
+    char buf[256];
+    va_list ap;
+    int n;
+    FILE *f;
+
+    if (mode < 0) {
+        const char *e = getenv("CCR_GLES_DEBUG");
+        mode = !e || !*e ? 0 : (e[0] == '1' && !e[1]) ? 1 : 2;
+        path = e;
+    }
+    if (!mode) {
+        return;
+    }
+    n = snprintf(buf, sizeof(buf), "libEGL(wrap) pid %d: ", (int)getpid());
+    va_start(ap, fmt);
+    vsnprintf(buf + n, sizeof(buf) - n - 2, fmt, ap);
+    va_end(ap);
+    strcat(buf, "\n");
+    if (mode == 1) {
+        fputs(buf, stderr);
+    } else if ((f = fopen(path, "a"))) {
+        fputs(buf, f);
+        fclose(f);
+    }
+}
+
+/* ------------------------------------------------------------------ vendor lib */
+static void *g_vh;
+static pthread_once_t g_vonce = PTHREAD_ONCE_INIT;
+
+static void try_open(const char *path)
+{
+    if (!g_vh) {
+        g_vh = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        dlog("dlopen(%s) -> %p%s%s", path, g_vh, g_vh ? "" : " : ", g_vh ? "" : dlerror());
+    }
+}
+
+static void vendor_open(void)
+{
+    Dl_info di;
+    char path[256];
+    const char *slash;
+
+    /* 1. sibling of this wrapper (dladdr gives the path the loader used) */
+    if (dladdr((void *)&vendor_open, &di) && di.dli_fname &&
+        (slash = strrchr(di.dli_fname, '/'))) {
+        snprintf(path, sizeof(path), "%.*s/" VENDOR_FILE, (int)(slash - di.dli_fname),
+                 di.dli_fname);
+        try_open(path);
+    }
+    /* 2. library search path (LD_LIBRARY_PATH / default) */
+    try_open(VENDOR_FILE);
+    /* 3. well-known locations */
+    try_open("/fs/mp/usr/lib/" VENDOR_FILE);
+    try_open("/mp/usr/lib/" VENDOR_FILE);
+    try_open("/usr/lib/" VENDOR_FILE);
+    if (!g_vh) {
+        dlog("FATAL: vendor " VENDOR_FILE " not found, all egl calls fail");
+    }
+}
+
+static void *vsym(const char *name)
+{
+    void *p = NULL;
+
+    pthread_once(&g_vonce, vendor_open);
+    if (g_vh) {
+        p = dlsym(g_vh, name);
+    }
+    if (!p) {
+        dlog("vendor symbol %s not available", name);
+    }
+    return p;
+}
+
+/* Vendor data symbols imported by the vendor GLES1/VG libraries. */
+EXPORT void *_gles1_fntbl;
+EXPORT void *_gles1_cm_fntbl;
+EXPORT void *_gles2_fntbl;
+EXPORT void *_vg_fntbl;
+
+static void sync_tbl(void *vendor_sym, void **mine)
+{
+    void **v = vendor_sym;
+
+    /* If the vendor library bound its own references to our exported variable
+     * (global scope first), v == its own unused copy and stays NULL: never copy
+     * a NULL over a value. */
+    if (v && v != mine && *v) {
+        *mine = *v;
+    }
+}
+static void sync_fntbls(void)
+{
+    static void *s[4];
+    static int done;
+
+    if (!g_vh) {
+        return;
+    }
+    if (!done) {
+        s[0] = dlsym(g_vh, "_gles1_fntbl");
+        s[1] = dlsym(g_vh, "_gles1_cm_fntbl");
+        s[2] = dlsym(g_vh, "_gles2_fntbl");
+        s[3] = dlsym(g_vh, "_vg_fntbl");
+        done = 1;
+    }
+    sync_tbl(s[0], &_gles1_fntbl);
+    sync_tbl(s[1], &_gles1_cm_fntbl);
+    sync_tbl(s[2], &_gles2_fntbl);
+    sync_tbl(s[3], &_vg_fntbl);
+}
+
+/* ------------------------------------------------------------------ ccr-gles transport (via libGLESv2) */
+typedef uint32_t (*ExecFn)(uint32_t, const uint32_t *, unsigned);
+typedef void *(*LookupFn)(const char *);
+
+static ExecFn g_exec;
+static LookupFn g_lookup;
+static int g_gl_tried;
+
+static void gl_resolve(void)
+{
+    void *h;
+
+    if (g_gl_tried) {
+        return;
+    }
+    g_exec = (ExecFn)dlsym(RTLD_DEFAULT, "__ccr_gles_exec");
+    g_lookup = (LookupFn)dlsym(RTLD_DEFAULT, "__ccr_gles_lookup");
+    if (g_exec && g_lookup) {
+        g_gl_tried = 1;
+        return;
+    }
+    /* Already loaded but not in the global scope? */
+    h = dlopen("libGLESv2.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (h) {
+        g_exec = (ExecFn)dlsym(h, "__ccr_gles_exec");
+        g_lookup = (LookupFn)dlsym(h, "__ccr_gles_lookup");
+    }
+    g_gl_tried = g_exec && g_lookup;     /* retry later otherwise */
+}
+
+/* eglGetProcAddress("gl*"): may load libGLESv2 (we are being asked for GL). */
+static void *gl_lookup_load(const char *name)
+{
+    void *h;
+
+    gl_resolve();
+    if (!g_lookup && (h = dlopen("libGLESv2.so.1", RTLD_NOW))) {
+        g_exec = (ExecFn)dlsym(h, "__ccr_gles_exec");
+        g_lookup = (LookupFn)dlsym(h, "__ccr_gles_lookup");
+    }
+    return g_lookup ? g_lookup(name) : NULL;
+}
+
+static void host_op(uint32_t op, const uint32_t *a, unsigned n)
+{
+    gl_resolve();
+    if (g_exec) {
+        g_exec(op, a, n);
+    }
+}
+
+/* window surfaces created in this process */
+#define MAXWIN 16
+static EGLSurface g_win[MAXWIN];
+static EGLint g_inited_w, g_inited_h;
 static int g_swap_ms = -1;
 
+static int is_win(EGLSurface s)
+{
+    int i;
 
-static EGLBoolean fail(EGLint e)
-{
-    g_err = e;
-    __ccr_gles_log("EGL error 0x%x", e);
-    return EGL_FALSE;
-}
-static EGLBoolean ok(void)
-{
-    g_err = EGL_SUCCESS;
-    return EGL_TRUE;
-}
-static int env_int(const char *n, int def)
-{
-    const char *e = getenv(n);
-
-    return e && *e ? atoi(e) : def;
+    for (i = 0; i < MAXWIN; i++) {
+        if (g_win[i] == s) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
-static Surf *surf_of(EGLSurface s)
+/* ------------------------------------------------------------------ plain forwarders */
+#define FWD(ret, fail, name, params, call)                                    \
+    EXPORT ret name params                                                    \
+    {                                                                         \
+        static ret(*f) params;                                                \
+        if (!f) {                                                             \
+            f = (ret(*) params)vsym(#name);                                   \
+        }                                                                     \
+        return f ? f call : (ret)(fail);                                      \
+    }
+
+FWD(EGLint, EGL_NOT_INITIALIZED, eglGetError, (void), ())
+FWD(EGLBoolean, 0, eglTerminate, (EGLDisplay d), (d))
+FWD(const char *, 0, eglQueryString, (EGLDisplay d, EGLint n), (d, n))
+FWD(EGLBoolean, 0, eglGetConfigs, (EGLDisplay d, EGLConfig *c, EGLint s, EGLint *n),
+    (d, c, s, n))
+FWD(EGLBoolean, 0, eglChooseConfig,
+    (EGLDisplay d, const EGLint *a, EGLConfig *c, EGLint s, EGLint *n), (d, a, c, s, n))
+FWD(EGLBoolean, 0, eglGetConfigAttrib, (EGLDisplay d, EGLConfig c, EGLint a, EGLint *v),
+    (d, c, a, v))
+FWD(EGLSurface, 0, eglCreatePbufferSurface, (EGLDisplay d, EGLConfig c, const EGLint *a),
+    (d, c, a))
+FWD(EGLSurface, 0, eglCreatePixmapSurface,
+    (EGLDisplay d, EGLConfig c, EGLNativePixmapType p, const EGLint *a), (d, c, p, a))
+FWD(EGLSurface, 0, eglCreatePbufferFromClientBuffer,
+    (EGLDisplay d, EGLenum t, EGLClientBuffer b, EGLConfig c, const EGLint *a),
+    (d, t, b, c, a))
+FWD(EGLBoolean, 0, eglQuerySurface, (EGLDisplay d, EGLSurface s, EGLint a, EGLint *v),
+    (d, s, a, v))
+FWD(EGLBoolean, 0, eglSurfaceAttrib, (EGLDisplay d, EGLSurface s, EGLint a, EGLint v),
+    (d, s, a, v))
+FWD(EGLBoolean, 0, eglBindTexImage, (EGLDisplay d, EGLSurface s, EGLint b), (d, s, b))
+FWD(EGLBoolean, 0, eglReleaseTexImage, (EGLDisplay d, EGLSurface s, EGLint b), (d, s, b))
+FWD(EGLBoolean, 0, eglSwapInterval, (EGLDisplay d, EGLint i), (d, i))
+FWD(EGLBoolean, 0, eglCopyBuffers, (EGLDisplay d, EGLSurface s, EGLNativePixmapType p),
+    (d, s, p))
+FWD(EGLContext, 0, eglCreateContext,
+    (EGLDisplay d, EGLConfig c, EGLContext sh, const EGLint *a), (d, c, sh, a))
+FWD(EGLBoolean, 0, eglDestroyContext, (EGLDisplay d, EGLContext c), (d, c))
+FWD(EGLBoolean, 0, eglQueryContext, (EGLDisplay d, EGLContext c, EGLint a, EGLint *v),
+    (d, c, a, v))
+FWD(EGLBoolean, 0, eglBindAPI, (EGLenum api), (api))
+FWD(EGLenum, 0, eglQueryAPI, (void), ())
+FWD(EGLContext, 0, eglGetCurrentContext, (void), ())
+FWD(EGLSurface, 0, eglGetCurrentSurface, (EGLint w), (w))
+FWD(EGLDisplay, 0, eglGetCurrentDisplay, (void), ())
+FWD(EGLBoolean, 0, eglWaitGL, (void), ())
+FWD(EGLBoolean, 0, eglWaitNative, (EGLint e), (e))
+FWD(EGLBoolean, 0, eglWaitClient, (void), ())
+FWD(EGLBoolean, 0, eglReleaseThread, (void), ())
+
+/* forwarders that also refresh the exported fntbl variables */
+#define FWD_SYNC(ret, fail, name, params, call)                               \
+    EXPORT ret name params                                                    \
+    {                                                                         \
+        static ret(*f) params;                                                \
+        ret r;                                                                \
+        if (!f) {                                                             \
+            f = (ret(*) params)vsym(#name);                                   \
+        }                                                                     \
+        r = f ? f call : (ret)(fail);                                         \
+        sync_fntbls();                                                        \
+        return r;                                                             \
+    }
+FWD_SYNC(EGLDisplay, 0, eglGetDisplay, (EGLNativeDisplayType d), (d))
+FWD_SYNC(EGLBoolean, 0, eglInitialize, (EGLDisplay d, EGLint *maj, EGLint *min), (d, maj, min))
+FWD_SYNC(EGLBoolean, 0, eglMakeCurrent,
+         (EGLDisplay d, EGLSurface dr, EGLSurface rd, EGLContext c), (d, dr, rd, c))
+
+/* ------------------------------------------------------------------ with host hooks */
+EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c, EGLNativeWindowType w,
+                                         const EGLint *a)
 {
-    uintptr_t i = (uintptr_t)s;
+    static EGLSurface (*f)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint *);
+    EGLSurface s;
+    EGLint sw = 0, sh = 0;
+    int i;
 
-    if (i < 1 || i > NSURF || !g_surf[i - 1].used) {
-        return NULL;
+    if (!f) {
+        f = (void *)vsym("eglCreateWindowSurface");
     }
-    return &g_surf[i - 1];
-}
-
-EXPORT EGLint eglGetError(void)
-{
-    EGLint e = g_err;
-
-    g_err = EGL_SUCCESS;
-    return e;
-}
-
-EXPORT EGLDisplay eglGetDisplay(EGLNativeDisplayType d)
-{
-    return DPY;
-}
-
-EXPORT EGLBoolean eglInitialize(EGLDisplay d, EGLint *major, EGLint *minor)
-{
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
+    s = f ? f(d, c, w, a) : NULL;
+    if (!s) {
+        return s;
     }
-    g_init = 1;
-    if (major) {
-        *major = 1;
+    for (i = 0; i < MAXWIN; i++) {
+        if (!g_win[i]) {
+            g_win[i] = s;
+            break;
+        }
     }
-    if (minor) {
-        *minor = 4;
-    }
-    return ok();
-}
-
-EXPORT EGLBoolean eglTerminate(EGLDisplay d)
-{
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
-    }
-    g_init = 0;
-    return ok();
-}
-
-EXPORT const char *eglQueryString(EGLDisplay d, EGLint name)
-{
-    if (d != DPY && d != NULL) {
-        fail(EGL_BAD_DISPLAY);
-        return NULL;
-    }
-    g_err = EGL_SUCCESS;
-    switch (name) {
-    case EGL_VENDOR: return "Imagination Technologies";
-    case EGL_VERSION: return "1.4";
-    case EGL_EXTENSIONS: return "";
-    case EGL_CLIENT_APIS: return "OpenGL_ES";
-    }
-    fail(EGL_BAD_PARAMETER);
-    return NULL;
-}
-
-EXPORT EGLBoolean eglGetConfigs(EGLDisplay d, EGLConfig *c, EGLint size, EGLint *num)
-{
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
-    }
-    if (!num) {
-        return fail(EGL_BAD_PARAMETER);
-    }
-    if (c && size > 0) {
-        c[0] = CFG;
-        *num = 1;
+    if (eglQuerySurface(d, s, EGL_WIDTH, &sw) != EGL_FALSE &&
+        eglQuerySurface(d, s, EGL_HEIGHT, &sh) != EGL_FALSE && sw > 0 && sh > 0) {
+        /* vendor size */
     } else {
-        *num = c ? 0 : 1;
+        sw = 800;
+        sh = 480;
     }
-    return ok();
-}
-
-EXPORT EGLBoolean eglChooseConfig(EGLDisplay d, const EGLint *attr, EGLConfig *c,
-                                  EGLint size, EGLint *num)
-{
-    /* Single config: every request is satisfied by it. */
-    return eglGetConfigs(d, c, size, num);
-}
-
-EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint a, EGLint *v)
-{
-    EGLint r;
-
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
+    dlog("window surface %p %dx%d", s, sw, sh);
+    if (sw != g_inited_w || sh != g_inited_h) {
+        g_inited_w = sw;
+        g_inited_h = sh;
+        host_op(GLH_INIT, (uint32_t[]){ (uint32_t)sw, (uint32_t)sh }, 2);
     }
-    if (c != CFG) {
-        return fail(EGL_BAD_CONFIG);
-    }
-    if (!v) {
-        return fail(EGL_BAD_PARAMETER);
-    }
-    switch (a) {
-    case 0x3020: r = 32; break;             /* BUFFER_SIZE */
-    case 0x3021: r = 8; break;              /* ALPHA_SIZE */
-    case 0x3022: case 0x3023: case 0x3024: r = 8; break; /* B/G/R */
-    case 0x3025: r = 24; break;             /* DEPTH_SIZE */
-    case 0x3026: r = 8; break;              /* STENCIL_SIZE */
-    case 0x3027: r = EGL_NONE; break;       /* CONFIG_CAVEAT */
-    case 0x3028: r = 1; break;              /* CONFIG_ID */
-    case 0x3029: r = 0; break;              /* LEVEL */
-    case 0x302A: case 0x302C: r = 2048; break; /* MAX_PBUFFER_HEIGHT/WIDTH */
-    case 0x302B: r = 2048 * 2048; break;    /* MAX_PBUFFER_PIXELS */
-    case 0x302D: r = EGL_TRUE; break;       /* NATIVE_RENDERABLE */
-    case 0x302E: r = 0x1420; break;         /* NATIVE_VISUAL_ID: GF_FORMAT_BGRA8888 */
-    case 0x302F: r = 0; break;              /* NATIVE_VISUAL_TYPE */
-    case 0x3031: case 0x3032: r = 0; break; /* SAMPLES, SAMPLE_BUFFERS */
-    case 0x3033: r = 0x0005; break;         /* SURFACE_TYPE: PBUFFER|WINDOW */
-    case 0x3034: r = EGL_NONE; break;       /* TRANSPARENT_TYPE */
-    case 0x3035: case 0x3036: case 0x3037: r = 0; break;
-    case 0x3039: case 0x303A: r = EGL_FALSE; break; /* BIND_TO_TEXTURE_* */
-    case 0x303B: r = 0; break;              /* MIN_SWAP_INTERVAL */
-    case 0x303C: r = 1; break;              /* MAX_SWAP_INTERVAL */
-    case 0x303D: case 0x303E: r = 0; break; /* LUMINANCE_SIZE, ALPHA_MASK_SIZE */
-    case 0x303F: r = 0x308E; break;         /* COLOR_BUFFER_TYPE: RGB_BUFFER */
-    case 0x3040: r = 0x0004; break;         /* RENDERABLE_TYPE: OPENGL_ES2 */
-    case 0x3041: r = 0; break;              /* MATCH_NATIVE_PIXMAP */
-    case 0x3042: r = 0x0004; break;         /* CONFORMANT */
-    default:
-        return fail(EGL_BAD_ATTRIBUTE);
-    }
-    *v = r;
-    return ok();
-}
-
-EXPORT EGLContext eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share,
-                                   const EGLint *attr)
-{
-    int i;
-
-    if (d != DPY) {
-        fail(EGL_BAD_DISPLAY);
-        return NULL;
-    }
-    for (i = 0; i < NCTX; i++) {
-        if (!g_ctx_used[i]) {
-            g_ctx_used[i] = 1;
-            g_err = EGL_SUCCESS;
-            return (EGLContext)(uintptr_t)(i + 1);
-        }
-    }
-    fail(EGL_BAD_ALLOC);
-    return NULL;
-}
-
-EXPORT EGLBoolean eglDestroyContext(EGLDisplay d, EGLContext ctx)
-{
-    uintptr_t i = (uintptr_t)ctx;
-
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
-    }
-    if (i < 1 || i > NCTX || !g_ctx_used[i - 1]) {
-        return fail(EGL_BAD_CONTEXT);
-    }
-    g_ctx_used[i - 1] = 0;
-    if (g_cur_ctx == ctx) {
-        g_cur_ctx = NULL;
-        g_cur_draw = NULL;
-    }
-    return ok();
-}
-
-static EGLSurface new_surface(int window, EGLint w, EGLint h)
-{
-    int i;
-
-    for (i = 0; i < NSURF; i++) {
-        if (!g_surf[i].used) {
-            g_surf[i].used = 1;
-            g_surf[i].window = window;
-            g_surf[i].w = w;
-            g_surf[i].h = h;
-            g_err = EGL_SUCCESS;
-            return (EGLSurface)(uintptr_t)(i + 1);
-        }
-    }
-    fail(EGL_BAD_ALLOC);
-    return NULL;
-}
-
-EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c,
-                                         EGLNativeWindowType win, const EGLint *attr)
-{
-    if (d != DPY) {
-        fail(EGL_BAD_DISPLAY);
-        return NULL;
-    }
-    if (c != CFG) {
-        fail(EGL_BAD_CONFIG);
-        return NULL;
-    }
-    return new_surface(1, env_int("CCR_EGL_WIDTH", 800), env_int("CCR_EGL_HEIGHT", 480));
-}
-
-EXPORT EGLSurface eglCreatePbufferSurface(EGLDisplay d, EGLConfig c, const EGLint *attr)
-{
-    EGLint w = 1, h = 1;
-
-    if (d != DPY) {
-        fail(EGL_BAD_DISPLAY);
-        return NULL;
-    }
-    for (; attr && *attr != EGL_NONE; attr += 2) {
-        if (attr[0] == EGL_WIDTH) {
-            w = attr[1];
-        } else if (attr[0] == EGL_HEIGHT) {
-            h = attr[1];
-        }
-    }
-    __ccr_gles_log("eglCreatePbufferSurface %dx%d: pbuffers are not rendered off-screen", w, h);
-    return new_surface(0, w, h);
-}
-
-EXPORT EGLSurface eglCreatePixmapSurface(EGLDisplay d, EGLConfig c,
-                                         EGLNativePixmapType p, const EGLint *attr)
-{
-    fail(EGL_BAD_NATIVE_PIXMAP);
-    return NULL;
-}
-
-EXPORT EGLSurface eglCreatePbufferFromClientBuffer(EGLDisplay d, EGLenum t,
-                                                   EGLClientBuffer b, EGLConfig c,
-                                                   const EGLint *attr)
-{
-    fail(EGL_BAD_PARAMETER);
-    return NULL;
+    return s;
 }
 
 EXPORT EGLBoolean eglDestroySurface(EGLDisplay d, EGLSurface s)
 {
-    Surf *sf = surf_of(s);
+    static EGLBoolean (*f)(EGLDisplay, EGLSurface);
+    int i;
 
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
+    for (i = 0; i < MAXWIN; i++) {
+        if (g_win[i] == s) {
+            g_win[i] = NULL;
+        }
     }
-    if (!sf) {
-        return fail(EGL_BAD_SURFACE);
+    if (!f) {
+        f = (void *)vsym("eglDestroySurface");
     }
-    sf->used = 0;
-    if (g_cur_draw == s) {
-        g_cur_draw = NULL;
-    }
-    return ok();
-}
-
-EXPORT EGLBoolean eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint a, EGLint *v)
-{
-    Surf *sf = surf_of(s);
-
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
-    }
-    if (!sf) {
-        return fail(EGL_BAD_SURFACE);
-    }
-    if (!v) {
-        return fail(EGL_BAD_PARAMETER);
-    }
-    switch (a) {
-    case EGL_WIDTH: *v = sf->w; break;
-    case EGL_HEIGHT: *v = sf->h; break;
-    case EGL_CONFIG_ID: *v = 1; break;
-    case EGL_LARGEST_PBUFFER: *v = 0; break;
-    case EGL_RENDER_BUFFER: *v = EGL_BACK_BUFFER; break;
-    case EGL_SWAP_BEHAVIOR: *v = EGL_BUFFER_DESTROYED; break;
-    case EGL_HORIZONTAL_RESOLUTION: case EGL_VERTICAL_RESOLUTION: *v = -1; break;
-    case EGL_PIXEL_ASPECT_RATIO: *v = 10000; break;     /* 1.0 * EGL_DISPLAY_SCALING */
-    default: return fail(EGL_BAD_ATTRIBUTE);
-    }
-    return ok();
-}
-
-EXPORT EGLBoolean eglSurfaceAttrib(EGLDisplay d, EGLSurface s, EGLint a, EGLint v)
-{
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
-    }
-    if (!surf_of(s)) {
-        return fail(EGL_BAD_SURFACE);
-    }
-    return ok();
-}
-
-EXPORT EGLBoolean eglBindAPI(EGLenum api)
-{
-    if (api != EGL_OPENGL_ES_API) {
-        return fail(EGL_BAD_PARAMETER);
-    }
-    g_api = api;
-    return ok();
-}
-EXPORT EGLenum eglQueryAPI(void)
-{
-    return g_api;
-}
-
-EXPORT EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read,
-                                 EGLContext ctx)
-{
-    Surf *sf = draw ? surf_of(draw) : NULL;
-
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
-    }
-    if (draw && !sf) {
-        return fail(EGL_BAD_SURFACE);
-    }
-    g_cur_ctx = ctx;
-    g_cur_draw = ctx ? draw : NULL;
-    if (ctx && sf && sf->window) {
-        __ccr_gles_exec(GLH_INIT, (uint32_t[]){ (uint32_t)sf->w, (uint32_t)sf->h }, 2);
-    }
-    return ok();
-}
-
-EXPORT EGLContext eglGetCurrentContext(void) { return g_cur_ctx; }
-EXPORT EGLSurface eglGetCurrentSurface(EGLint which) { return g_cur_draw; }
-EXPORT EGLDisplay eglGetCurrentDisplay(void) { return g_cur_ctx ? DPY : NULL; }
-
-EXPORT EGLBoolean eglQueryContext(EGLDisplay d, EGLContext c, EGLint a, EGLint *v)
-{
-    if (!v) {
-        return fail(EGL_BAD_PARAMETER);
-    }
-    switch (a) {
-    case EGL_CONFIG_ID: *v = 1; break;
-    case EGL_CONTEXT_CLIENT_TYPE: *v = EGL_OPENGL_ES_API; break;
-    case EGL_CONTEXT_CLIENT_VERSION: *v = 2; break;
-    case EGL_RENDER_BUFFER: *v = EGL_BACK_BUFFER; break;
-    default: return fail(EGL_BAD_ATTRIBUTE);
-    }
-    return ok();
-}
-
-EXPORT EGLBoolean eglSwapInterval(EGLDisplay d, EGLint i)
-{
-    return d == DPY ? ok() : fail(EGL_BAD_DISPLAY);
+    return f ? f(d, s) : EGL_FALSE;
 }
 
 EXPORT EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
-    Surf *sf = surf_of(s);
+    static EGLBoolean (*f)(EGLDisplay, EGLSurface);
+    EGLBoolean r;
 
-    if (d != DPY) {
-        return fail(EGL_BAD_DISPLAY);
+    if (!f) {
+        f = (void *)vsym("eglSwapBuffers");
     }
-    if (!sf) {
-        return fail(EGL_BAD_SURFACE);
-    }
-    if (g_cur_ctx && sf->window) {
-        __ccr_gles_exec(GLH_SNAPSHOT, NULL, 0);
+    r = f ? f(d, s) : EGL_FALSE;
+    if (is_win(s)) {
+        host_op(GLH_SNAPSHOT, NULL, 0);
     }
     if (g_swap_ms < 0) {
-        g_swap_ms = env_int("CCR_EGL_SWAP_MS", 16);
+        const char *e = getenv("CCR_EGL_SWAP_MS");
+        g_swap_ms = e && *e ? atoi(e) : 0;
     }
     if (g_swap_ms > 0) {
-        usleep((unsigned)g_swap_ms * 1000u);    /* stand-in for vsync */
+        usleep((unsigned)g_swap_ms * 1000u);
     }
-    return ok();
+    return r;
 }
 
-EXPORT EGLBoolean eglCopyBuffers(EGLDisplay d, EGLSurface s, EGLNativePixmapType p)
-{
-    return fail(EGL_BAD_NATIVE_PIXMAP);
-}
-EXPORT EGLBoolean eglBindTexImage(EGLDisplay d, EGLSurface s, EGLint b)
-{
-    return fail(EGL_BAD_SURFACE);
-}
-EXPORT EGLBoolean eglReleaseTexImage(EGLDisplay d, EGLSurface s, EGLint b)
-{
-    return fail(EGL_BAD_SURFACE);
-}
-EXPORT EGLBoolean eglWaitGL(void) { return ok(); }
-EXPORT EGLBoolean eglWaitNative(EGLint e) { return ok(); }
-EXPORT EGLBoolean eglWaitClient(void) { return ok(); }
-EXPORT EGLBoolean eglReleaseThread(void)
-{
-    g_cur_ctx = NULL;
-    g_cur_draw = NULL;
-    return ok();
-}
-
-typedef void (*FnPtr)(void);
 EXPORT FnPtr eglGetProcAddress(const char *name)
 {
+    static FnPtr (*f)(const char *);
+    FnPtr p;
+
     if (!name) {
         return NULL;
     }
-    if (!strncmp(name, "gl", 2)) {
-        FnPtr f = (FnPtr)__ccr_gles_lookup(name);
-
-        if (!f) {
-            __ccr_gles_log("eglGetProcAddress(%s): not available", name);
+    if (name[0] == 'g' && name[1] == 'l') {
+        /* never hand out vendor GL; program-binary extensions are not offered */
+        if (strstr(name, "Binary")) {
+            return NULL;
         }
-        return f;
+        p = (FnPtr)gl_lookup_load(name);
+        if (!p) {
+            dlog("eglGetProcAddress(%s): not available", name);
+        }
+        return p;
     }
-    if (!strncmp(name, "egl", 3)) {
-        __ccr_gles_log("eglGetProcAddress(%s): egl extension not available", name);
+    if (!f) {
+        f = (FnPtr(*)(const char *))vsym("eglGetProcAddress");
     }
-    return NULL;
+    p = f ? f(name) : NULL;
+    sync_fntbls();
+    return p;
 }

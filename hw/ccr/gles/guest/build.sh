@@ -27,8 +27,11 @@ $LLD $LDFLAGS -soname libGLESv2.so.1 -o "$OUT/libGLESv2.so.1" "$OUT/libGLESv2.o"
     "$LIBDIR/libc.so.3"
 # shellcheck disable=SC2086
 $LLD $LDFLAGS -soname libEGL.so.1 -o "$OUT/libEGL.so.1" "$OUT/libEGL.o" \
-    "$OUT/libGLESv2.so.1" "$LIBDIR/libc.so.3"
+    "$LIBDIR/libc.so.3"
 
 # Match the vendor libs' ELF header flags (EABI5, no float-ABI bits).
 python3 -I "$HERE/fixup_and_check.py" "$OUT/libGLESv2.so.1" "$OUT/libEGL.so.1"
+# Renamed vendor copy (needs the original libEGL.so.1; skipped if not present).
+VENDOR=${VENDOR_EGL:-$HERE/../../../../../../QNX/GM_Volt_22222221/fs0_extracted/libEGL.so.1}
+[ -f "$VENDOR" ] && python3 -I "$HERE/patch_vendor_egl.py" "$VENDOR" "$OUT/libEGLv.so.1"
 echo "built: $OUT/libGLESv2.so.1 $OUT/libEGL.so.1"

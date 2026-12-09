@@ -98,6 +98,3 @@ arm_common_system_ss.add(when: 'CONFIG_ARM_GICV5', if_true: files(
 arm_user_ss.add(files(
   'tlb_helper.c',
 ))
-
-# CCR guest-GL HLE hook; the source lives with the rest of the GLES bridge (see hw/ccr/gles/meson.build)
-arm_system_ss.add(files('../../../hw/ccr/gles/gles_hook.c'))

@@ -65,9 +65,17 @@ def main():
         print(f"== {name}: soname={o['soname']} needed={o['needed']} flags={o['flags']:#x} osabi={o['osabi']}")
         print("   dyn tags:", o['tags'])
         print("   segments:", o['ph'])
+        if name == 'libEGL.so.1':
+            # wrapper must not export vendor internals (vendor must bind them to itself)
+            bad_ex = sorted(n for n in defined if n.startswith(('__khr', '__egl', '_egl', 'egl_disp')))
+            if bad_ex:
+                print("   FAIL: wrapper exports vendor internals", bad_ex); ok = False
+            if any(n in undef for n in ('__ccr_gles_exec', '__ccr_gles_lookup', '__ccr_gles_log')):
+                print("   FAIL: wrapper must not link libGLESv2 symbols"); ok = False
         if o['soname'] != [name]:
             print("   FAIL: SONAME"); ok = False
-        extra = [n for n in o['needed'] if n not in ('libc.so.3', 'libm.so.2', 'libGLESv2.so.1')]
+        allowed = ('libc.so.3', 'libm.so.2') if name == 'libEGL.so.1' else ('libc.so.3', 'libm.so.2', 'libGLESv2.so.1')
+        extra = [n for n in o['needed'] if n not in allowed]
         if extra:
             print("   FAIL: unexpected DT_NEEDED", extra); ok = False
         # undefined symbols must be libc (can't verify exhaustively: report non-libc-looking ones)
@@ -75,8 +83,6 @@ def main():
             if os.environ.get('QNX_TARGET') and os.path.exists(os.path.join(os.environ['QNX_TARGET'], 'armle-v7/lib/libc.so.3')) else None
         libc_def = {n for n, df, b in libc['syms'] if df} if libc else set()
         other = set()
-        if name == 'libEGL.so.1':
-            other = {n for n in defined if False}
         bad = sorted(n for n in undef if libc and n not in libc_def and not n.startswith('__ccr_') and n != '__cxa_finalize')
         if bad:
             print("   FAIL: undefined symbols not in libc:", bad); ok = False
@@ -84,7 +90,7 @@ def main():
         op = os.path.join(ORIG, name)
         if os.path.exists(op):
             orig = parse(op)
-            want = {n for n, df, b in orig['syms'] if df and n and (n.startswith('gl') or (n.startswith('egl') and not n.startswith('egl_')))}
+            want = {n for n, df, b in orig['syms'] if df and n and (n.startswith('gl') or (n.startswith('egl') and not n.startswith('egl_')) or n in ('_gles1_fntbl', '_gles1_cm_fntbl', '_gles2_fntbl', '_vg_fntbl'))}
             missing = sorted(want - defined)
             print(f"   original gl/egl exports: {len(want)}, missing: {missing}")
             if missing:
