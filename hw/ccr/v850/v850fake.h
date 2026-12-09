@@ -43,4 +43,6 @@ void v850fake_input_attach(DeviceState *dev);
 const char *v850fake_ui_key(const char *name, bool down);
 const char *v850fake_ui_knob(const char *name, int steps);
 
+const char *v850fake_raw_frame(uint8_t src, uint8_t dst, uint8_t op, const uint8_t *d, uint8_t len);
+
 #endif

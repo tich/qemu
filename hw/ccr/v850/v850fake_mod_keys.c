@@ -348,3 +348,13 @@ const char *v850fake_knob_turn(const V850KnobDef *k, int steps)
     }
     return "ok";
 }
+
+/* Debug: send an arbitrary frame to QNX (socket command `frame SRC DST OP [hex data...]`). */
+const char *v850fake_raw_frame(uint8_t src, uint8_t dst, uint8_t op, const uint8_t *d, uint8_t len)
+{
+    if (!keys_s) {
+        return "err V850 link not up yet";
+    }
+    v850fake_send(keys_s, &v850fake_mod_keys, src, dst, op, d, len);
+    return "ok sent";
+}

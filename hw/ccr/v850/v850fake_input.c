@@ -125,6 +125,16 @@ static void handle_line(char *line)
         } else {
             reply("%s", v850fake_knob_turn(k, (int)strtol(ARG(2), NULL, 0)));
         }
+    } else if (!g_ascii_strcasecmp(cmd, "frame") && a->len >= 4) {
+        /* frame SRC DST OP [data bytes], all numbers hex/dec (debug aid for HMI experiments) */
+        uint8_t d[0x68];
+        unsigned i, n = 0;
+
+        for (i = 4; i < a->len && n < sizeof(d); i++) {
+            d[n++] = strtoul(ARG(i), NULL, 0);
+        }
+        reply("%s", v850fake_raw_frame(strtoul(ARG(1), NULL, 0), strtoul(ARG(2), NULL, 0),
+                                       strtoul(ARG(3), NULL, 0), d, n));
     } else {
         reply("err unknown command (try help)");
     }
