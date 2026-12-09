@@ -268,6 +268,15 @@ enum V850FakeVehicleBrand {
  * security message at all the HMI stays on its initial black frame, so DO NOT push this
  * message unless deliberately testing the lock pages.
  */
+/* Ignition state byte of HMI/0xe7 (V850 FUN_0009c060 <- events 0x1300/1301/1317/1315/1313). */
+enum V850FakeIgnition {
+    V850FAKE_IGN_OFF = 0,
+    V850FAKE_IGN_OFF_SEQUENCE_DONE = 1,
+    V850FAKE_IGN_ACCESSORY = 2,
+    V850FAKE_IGN_RUN = 3,
+    V850FAKE_IGN_CRANK = 4,
+};
+
 enum V850FakeSecurityState {
     V850FAKE_SECURITY_LOCKED = 1,   /* also 0 and 9+ */
     V850FAKE_SECURITY_NO_VIN = 2,

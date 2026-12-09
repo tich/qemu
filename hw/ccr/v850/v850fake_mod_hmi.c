@@ -177,10 +177,32 @@ static bool hmi_on_msg(struct V850FakeState *s, const V850FakeModule *self,
             }
             hmi_script_add(V850FAKE_MOD_SECURITY, V850FAKE_QNX_HMI_A,
                            V850FAKE_IN_SECURITY_STATUS, &sec, sizeof(sec));
-            memset(r, 0, sizeof(r));
             for (i = 0; i < 6; i++) {
+                memset(r, 0, sizeof(r));
+                if (more[i].op == 0xe7) {
+                    /* HMI/0xe7 = ignition state (FUN_0009c060): 0 off, 1 off-sequence done,
+                     * 2 accessory, 3 run, 4 crank. HMI_AL FUN_00117520 -> DP 0x1c0000ad. A zero
+                     * body means "off" and overwrites HMI_AL's default of 3 (run). */
+                    r[0] = V850FAKE_IGN_RUN;
+                } else if (more[i].op == 0xb7) {
+                    /* HMI/0xb7 (HMI_OPB7, FUN_0019d8ec): (id, value) pairs. Zero bodies are no-ops;
+                     * id 10 -> SendHMIEvent(0x102 if val==0 else 0x101), id 11 -> DP 0x1c00013e. */
+                    r[0] = 1;
+                    r[1] = (i == 2) ? 0x0a : 0x0b;
+                    r[2] = 0;
+                }
                 hmi_script_add(more[i].src, V850FAKE_QNX_HMI_A, more[i].op, r, more[i].len);
             }
+            /* The same ignition byte also goes to APP_SUM (USBUPDT_MID queue): type 1 = ACC/ignition
+             * state (g_u8SUMVehcACCStatus), type 2 = vehicle movement (0 = parked). */
+            {
+                static const uint8_t sum_ign[2] = { 1, V850FAKE_IGN_RUN };
+                static const uint8_t sum_move[2] = { 2, 0 };
+
+                hmi_script_add(V850FAKE_MOD_HMI, V850FAKE_QNX_USBUPDT, 0xe7, sum_ign, 2);
+                hmi_script_add(V850FAKE_MOD_HMI, V850FAKE_QNX_USBUPDT, 0xe7, sum_move, 2);
+            }
+            memset(r, 0, sizeof(r));
             /* FUN_0009a068 also sends the type-0x0b record to MediaService; FUN_0009bdb2 an empty 0xae to USBUPDT. */
             r[0] = 0x0b;
             hmi_script_add(V850FAKE_MOD_HMI, V850FAKE_QNX_MEDIA_SERVICE,
