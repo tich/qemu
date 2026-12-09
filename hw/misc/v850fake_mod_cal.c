@@ -1950,6 +1950,7 @@ QEMU_BUILD_BUG_ON(sizeof(struct V850FakeCalRvcData) != 94);
 QEMU_BUILD_BUG_ON(offsetof(struct V850FakeCalSystemData, rotary_touch_hmi) != 350);
 
 static const struct V850FakeCalSystemData v850fake_cal_system_data = {
+    .welcome_animation_available = 1,   /* the car-on welcome animation exists */
     .calibrate_systems = {1, 0},
     .rotary_touch_hmi = 1,
     /* 2013 US Chevrolet Volt feature set (values chosen from the property

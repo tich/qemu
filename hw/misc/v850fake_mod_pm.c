@@ -46,7 +46,7 @@ enum {
  * IPC_OPC_WAKEUP (0x37) payload, parsed by SS_PowerManager FUN_00104b9c /
  * FUN_001065ec. data[] follows the 4-byte header (src,dst,op,len).
  */
-#define V850FAKE_PM_WAKEUP_LEVEL    1   /* 1=L1, 2=L2, else L3 */
+#define V850FAKE_PM_WAKEUP_LEVEL    3   /* 1=L1, 2=L2, else L3; the real V850 (FUN_00049dfe) sends 3 */
 #define V850FAKE_PM_WAKEUP_COLD     1   /* type: nonzero=COLD, 0=WARM */
 #define V850FAKE_PM_WAKEUP_ACC_ON   1   /* factor: 0=UNUSED, 1=ACC-ON */
 #define V850FAKE_PM_WAKEUP_RESET    0   /* LastReasonForReset */

@@ -941,6 +941,8 @@ static const V850FakeModule *const v850fake_modules[] = {
     &v850fake_mod_cal,
     &v850fake_mod_pm,
     &v850fake_mod_hmi,
+    &v850fake_mod_aqa,
+    &v850fake_mod_aqa_play,
 };
 
 static bool v850fake_try_module(V850FakeState *s, const V850Msg *m)

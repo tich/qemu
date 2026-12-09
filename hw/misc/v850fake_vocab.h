@@ -80,7 +80,7 @@ enum V850FakeModAddr {
     V850FAKE_MOD_DAB = 0xc4,  /* DAB station list */
     V850FAKE_MOD_XM = 0xcf,  /* XM_module.cpp */
     V850FAKE_MOD_UNKE0 = 0xe0,  /* unnamed */
-    V850FAKE_MOD_UNKE2 = 0xe2,  /* unnamed */
+    V850FAKE_MOD_UNKE2 = 0xe2,  /* config/vehicle status (0x07 HandleConfigStatusMessage, 0xea/0xe9/0xe5/0xec...) */
     V850FAKE_MOD_SECURITY = 0xeb,  /* security_module.cpp: HandleSecurityMessage (theft lock state) */
 };
 
@@ -216,6 +216,7 @@ struct V850FakeInNavDimming {
 enum V850FakeSecurityState {
     V850FAKE_SECURITY_LOCKED = 1,   /* also 0 and 9+ */
     V850FAKE_SECURITY_NO_VIN = 2,
+    V850FAKE_SECURITY_NORMAL = 3,   /* V850 FUN_000c39ee: 3 (or 7) when VIN is learned/ok */
     V850FAKE_SECURITY_CALIBRATE = 8,
 };
 struct V850FakeInSecurityStatus {
@@ -252,6 +253,38 @@ struct V850FakeInTunerStatus {
     uint8_t d26, d27;
 } QEMU_PACKED;             /* 28 bytes */
 
+/*
+ * V850FAKE_MOD_UNKE2 / 0x07 = HandleConfigStatusMessage (huge handler, FUN_001175e0):
+ * header {count, b1, b2} followed by `count` records, each a 3-byte {type, b9, b10} prefix
+ * and a per-type body. Only type 1 (vehicle/radio config status; writes DP 0xa0000xx/0xe0000xx/
+ * 0x1c0001xx/0x2c0000xx ...) is described: 75 bytes in total. Byte roles are named after the
+ * unpacked struct offset the handler reads them from (record base + offset). A field of 0xff in
+ * f0c[0]/f0c[1] means "unavailable" (DP 0xa00002e / 0xa000024 = 0).
+ */
+struct V850FakeInConfigStatusHdr {
+    uint8_t count;
+    uint8_t b1, b2;
+} QEMU_PACKED;
+
+struct V850FakeInConfigRecord1 {
+    uint8_t type;        /* 1 */
+    uint8_t b9, b10;
+    uint8_t f0c[8];      /* +0x0c..+0x13: [0]=DP 0xa00001c (0xff=n/a), [1]=DP 0xa000025 (0xff=n/a), [2]=DP 0x4c000005, [5]=flag bits, [6]=DP 0xa00002b, [7]=DP 0xa00001e */
+    uint8_t f14[4];      /* +0x14..+0x17: [0] switch 0..3 -> DP 0xa00001f/0xa000023, [1]=DP 0xa000022, [2]=DP 0xa000021, [3]=DP 0xa000020 */
+    uint8_t f18[3];      /* +0x18..+0x1a: [0]=DP 0xe00001f, [2]=DP 0x1c000137 */
+    uint8_t f1b[8];      /* +0x1b,0x1c,0x1d,0x1e,0x1f,0x20,0x22,0x21: [1]=DP 0x1c00013b (+0x1c) */
+    uint8_t f23, f24;
+    uint8_t f25[42];     /* +0x25..+0x4e */
+    uint8_t f4f[5];      /* +0x4f..+0x53: [0]=DP 0xa000015, [1]=DP 0xa000016, [2]=DP 0xa000027, [4]=DP 0xc00000e */
+} QEMU_PACKED;           /* 75 bytes */
+
+struct V850FakeInConfigStatus1 {
+    struct V850FakeInConfigStatusHdr hdr;
+    struct V850FakeInConfigRecord1 rec;
+} QEMU_PACKED;           /* 78 bytes */
+
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInConfigRecord1) != 75);
+QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInConfigStatus1) != 78);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInAudioSrcChange) != 1);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInNavDimming) != 1);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInSecurityStatus) != 1);

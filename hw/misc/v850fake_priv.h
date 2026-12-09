@@ -84,6 +84,8 @@ void v850fake_cal_set_last_category(struct V850FakeState *s, uint8_t category_id
 extern const V850FakeModule v850fake_mod_cal;
 extern const V850FakeModule v850fake_mod_pm;
 extern const V850FakeModule v850fake_mod_hmi;
+extern const V850FakeModule v850fake_mod_aqa;
+extern const V850FakeModule v850fake_mod_aqa_play;
 
 /* Byte helpers shared by the link layer and the modules. */
 static inline uint16_t rd_be16(const uint8_t *p)
