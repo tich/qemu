@@ -23,7 +23,7 @@
 
 #include "translate.h"
 #ifndef CONFIG_USER_ONLY
-#include "../gles_hook.h"
+#include "hw/ccr/gles/gles_hook.h"
 #endif
 #include "translate-a32.h"
 #define TCG_ADDRESS_BITS 32

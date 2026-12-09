@@ -46,8 +46,8 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "system/system.h"
-#include "chardev/char-p17fake.h"
-#include "hw/misc/v850fake.h"
+#include "hw/ccr/p17/char-p17fake.h"
+#include "hw/ccr/v850/v850fake.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/omap.h"
 #include "hw/arm/machines-qom.h"
@@ -194,7 +194,7 @@ static void ccr_init(MachineState *machine)
      * else -- see investigations/qnx-panasonic-emulation/LOG.md's
      * "AM3517-side pivot," "Full SS_TSI<->V850 state machine decoded,"
      * and "Correction: not the V850 at all" entries (2026-12-04/05) for
-     * the reverse-engineering, and chardev/char-p17fake.c for what it
+     * the reverse-engineering, and hw/ccr/p17/char-p17fake.c for what it
      * does and doesn't model.
      */
     Chardev *p17fake_chr = p17fake_chr_new("p17fake-uart4");
@@ -205,7 +205,7 @@ static void ccr_init(MachineState *machine)
     /*
      * SS_TSI resets the real P17 module via GPIO2 (module index 1)
      * bit 27 after 30 failed/missing replies -- see
-     * chardev/char-p17fake.c's p17fake_reset_in() comment for how
+     * hw/ccr/p17/char-p17fake.c's p17fake_reset_in() comment for how
      * this was found. hw/gpio/omap_gpio.c exposes all 6 modules'
      * outputs as one flat qdev_init_gpio_out() array, 32 lines per
      * module in module order, so GPIO2 bit 27 is flat line
@@ -230,7 +230,7 @@ static void ccr_init(MachineState *machine)
      * num_cs=1) plus two more GPIO6 lines, immediate neighbors of the
      * GPIO183 "CAN wakeup" bit above: bit 22 (flat line 182) = SRDY,
      * bit 21 (flat line 181) = SREQ, both AM3517-side inputs (i.e.
-     * driven by the V850, not us). See hw/misc/v850fake.c's header
+     * driven by the V850, not us). See hw/ccr/v850/v850fake.c's header
      * comment for the full trace and for the 140-byte link-layer
      * frame format it now implements (confirmed working end-to-end
      * 2026-12-06: the handshake completes and real messages flow --

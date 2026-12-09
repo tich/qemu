@@ -1,12 +1,12 @@
 /*
  * Behavioral stand-in for the real V850 "CNR" microcontroller, on the
- * other end of SS_SCM_IPC's SPI link -- unlike chardev/char-p17fake.c's
+ * other end of SS_SCM_IPC's SPI link -- unlike hw/ccr/p17/char-p17fake.c's
  * UART4 peer, which turned out NOT to be the V850 (see that file's
  * header comment), this one really is. Implements the real link-layer
  * framing/state machine (sequence numbers, checksums, handshake) the
  * user reverse-engineered from the real V850 firmware; the message
  * layer riding on top of it is still unknown and not modeled. See
- * hw/misc/v850fake.c's header comment for the full writeup.
+ * hw/ccr/v850/v850fake.c's header comment for the full writeup.
  */
 #ifndef HW_MISC_V850FAKE_H
 #define HW_MISC_V850FAKE_H

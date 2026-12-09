@@ -1,5 +1,5 @@
 /*
- * Internal interface between hw/misc/v850fake.c (link layer, routing
+ * Internal interface between hw/ccr/v850/v850fake.c (link layer, routing
  * table, dispatcher, outgoing FIFO) and the per-module files
  * (v850fake_mod_*.c). Not installed -- only the v850fake*.c files in
  * this directory include it.

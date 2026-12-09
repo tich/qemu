@@ -109,7 +109,7 @@ static void omap_mcspi_transfer_run(OmapMcspiState *s, int chnum, bool new_tx)
          * (inherited from upstream QEMU) silently dropped every one
          * of that driver's real transfers rather than erroring, since
          * no device had ever attached a txrx peer before
-         * hw/misc/v850fake.c -- `ch->txrx` was always NULL and the
+         * hw/ccr/v850/v850fake.c -- `ch->txrx` was always NULL and the
          * gate's effect on this branch was moot. Unconditionally
          * entering here when a peer is attached only changes behavior
          * for that new path; it changes nothing for any existing

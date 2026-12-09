@@ -97,7 +97,7 @@
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "framebuffer.h"
-#include "gles_wire.h"
+#include "hw/ccr/gles/gles_wire.h"
 #include "system/address-spaces.h"
 #include "system/physmem.h"
 

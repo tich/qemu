@@ -205,7 +205,7 @@
  */
 
 #include "qemu/osdep.h"
-#include "hw/misc/v850fake.h"
+#include "v850fake.h"
 #include "v850fake_priv.h"
 #include "v850fake_vocab.h"
 #include "hw/core/qdev.h"

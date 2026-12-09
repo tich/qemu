@@ -54,7 +54,7 @@
  */
 
 #include "qemu/osdep.h"
-#include "chardev/char-p17fake.h"
+#include "char-p17fake.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"

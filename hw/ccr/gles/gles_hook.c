@@ -16,8 +16,8 @@
 #include "cpu.h"
 #include "exec/cpu-common.h"
 #include "helper.h"
-#include "../gles_hook.h"
-#include "../../../hw/display/gles_wire.h"
+#include "gles_hook.h"
+#include "gles_wire.h"
 
 #define GLES_LIB_BASE   0x78300000u     /* libImgGLESv2.so load address (HMI) */
 #define HMI_MARKER_VA   0x0014003cu     /* HMI: hmi_task_function entry */

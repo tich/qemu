@@ -2,7 +2,7 @@
  * Minimal behavioral stand-in for whatever is really on the other end
  * of SS_TSI's UART4 serial protocol -- despite the name, likely a
  * display/touch controller, not the V850 "CNR" microcontroller. See
- * chardev/char-p17fake.c's header comment and
+ * hw/ccr/p17/char-p17fake.c's header comment and
  * investigations/qnx-panasonic-emulation/LOG.md's "Correction: not the
  * V850 at all" entry (2026-12-05) for why, and the other LOG.md entries
  * it references for the rest of the reverse-engineering this is based

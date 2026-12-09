@@ -142,10 +142,6 @@ endif
 
 system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
 system_ss.add(when: 'CONFIG_CCR', if_true: files('omap_dss.c'))
-system_ss.add(when: 'CONFIG_CCR', if_true: files('gles_host.c'))
-if host_os == 'darwin'
-  system_ss.add(when: 'CONFIG_CCR', if_true: declare_dependency(link_args: ['-framework', 'OpenGL']))
-endif
 
 modules += { 'hw-display': hw_display_modules }
 

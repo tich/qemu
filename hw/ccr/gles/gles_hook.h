@@ -1,6 +1,6 @@
 /*
  * Guest-call HLE hooks for the CCR emulation (front-end #1 of the GLES2
- * host-offload interface, see hw/display/gles_wire.h).  TEMP/experimental.
+ * host-offload interface, see hw/ccr/gles/gles_wire.h).  TEMP/experimental.
  */
 #ifndef TARGET_ARM_GLES_HOOK_H
 #define TARGET_ARM_GLES_HOOK_H

@@ -11,7 +11,6 @@ chardev_ss.add(files(
   'char-socket.c',
   'char-stdio.c',
   'char-udp.c',
-  'char-p17fake.c',
   'char.c',
 ))
 if host_os == 'windows'
