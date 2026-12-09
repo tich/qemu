@@ -280,8 +280,9 @@ enum V850FakeIgnition {
 enum V850FakeSecurityState {
     V850FAKE_SECURITY_LOCKED = 1,   /* also 0 and 9+ */
     V850FAKE_SECURITY_NO_VIN = 2,
-    V850FAKE_SECURITY_NORMAL = 3,   /* V850 FUN_000c39ee: 3 (or 7) when VIN is learned/ok */
-    V850FAKE_SECURITY_CALIBRATE = 8,
+    V850FAKE_SECURITY_VALET = 3,    /* shows the 'Valet Mode' label (DP 0x35000000 = 3); 4 too */
+    V850FAKE_SECURITY_NORMAL = 7,   /* verified 2026-12-09: normal HMI (DP 0x35000000 = 2); 5, 6 same mapping */
+    V850FAKE_SECURITY_CALIBRATE = 8, /* shows a 'CALIBRATE' screen (not 'unlocked', despite the decompile) */
 };
 struct V850FakeInSecurityStatus {
     uint8_t state;

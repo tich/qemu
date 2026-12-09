@@ -60,6 +60,7 @@
 #include "system/address-spaces.h"
 #include "hw/core/sysbus.h"
 #include "ui/console.h"
+#include "hw/ccr/panel/ccr_panel.h"
 
 /*
  * RAM sizing: not yet confirmed from a real memory map/config file --
@@ -92,6 +93,8 @@ struct CCRTouchState {
     Chardev *p17fake_chr;
     QemuInputHandlerState *hs;
     bool btn_down;
+    bool prev_down;
+    int grab;               /* 0 none, 1 drag started on the screen, 2 on the panel strip */
     int axis[INPUT_AXIS__MAX];
 };
 
@@ -117,11 +120,43 @@ static void ccr_touch_event(DeviceState *dev, QemuConsole *src,
 static void ccr_touch_sync(DeviceState *dev)
 {
     CCRTouchState *s = CCR_TOUCH(dev);
+    int top = ccr_panel_top(), total = ccr_panel_total_height();
+    int64_t ay = s->axis[INPUT_AXIS_Y];
     uint8_t x, y;
+    bool down = s->btn_down;
 
     x = (uint8_t)((int64_t)s->axis[INPUT_AXIS_X] * 255 / INPUT_EVENT_ABS_MAX);
-    y = (uint8_t)((int64_t)s->axis[INPUT_AXIS_Y] * 255 / INPUT_EVENT_ABS_MAX);
-    p17fake_chr_touch_event(s->p17fake_chr, s->btn_down, x, y);
+    if (!top) {                     /* no panel strip: console == head-unit image */
+        y = (uint8_t)(ay * 255 / INPUT_EVENT_ABS_MAX);
+        p17fake_chr_touch_event(s->p17fake_chr, down, x, y);
+        return;
+    }
+    /*
+     * The console is the 800 x top head-unit image plus the panel strip below it; pointer axes are
+     * normalized over the whole thing.  A press decides where the drag belongs: on the screen
+     * (touch, y clamped to the image) or on the strip (panel button, never reaches the guest touch).
+     */
+    int ypix = (int)(ay * total / INPUT_EVENT_ABS_MAX);
+    int xpix = (int)((int64_t)s->axis[INPUT_AXIS_X] * ccr_panel_width() / INPUT_EVENT_ABS_MAX);
+
+    if (down && !s->prev_down) {
+        s->grab = ypix < top ? 1 : 2;
+    }
+    if (s->grab == 2) {
+        ccr_panel_pointer(xpix, ypix - top, down);
+        p17fake_chr_touch_event(s->p17fake_chr, false, x, 254);
+    } else {
+        /* same 0..255 scale as before: 255 == the image height */
+        int64_t t = ay * total * 255 / ((int64_t)top * INPUT_EVENT_ABS_MAX);
+        int tmax = (top - 1) * 255 / top;
+
+        y = (uint8_t)(t > tmax ? tmax : t);
+        p17fake_chr_touch_event(s->p17fake_chr, down, x, y);
+    }
+    if (!down) {
+        s->grab = 0;
+    }
+    s->prev_down = down;
 }
 
 static const QemuInputHandler ccr_touch_handler = {

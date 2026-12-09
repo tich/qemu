@@ -164,14 +164,33 @@ void v850fake_input_attach(DeviceState *dev)
 {
     Chardev *chr = qemu_chr_find(INPUT_CHARDEV_ID);
 
+    /* DeviceState* == V850FakeState*: SysBusDevice is the first member.  Done even without the
+     * socket: the in-window panel (hw/ccr/panel) injects through v850fake_ui_*() below. */
+    v850fake_keys_init((struct V850FakeState *)dev);
     if (!chr) {
         return;
     }
-    /* DeviceState* == V850FakeState*: SysBusDevice is the first member. */
-    v850fake_keys_init((struct V850FakeState *)dev);
     if (!qemu_chr_fe_init(&input_chr, chr, NULL)) {
         return;
     }
     qemu_chr_fe_set_handlers(&input_chr, input_can_read, input_read, input_event, NULL, NULL,
                              NULL, true);
+}
+
+/* ---- in-process API for the in-window panel (hw/ccr/panel/ccr_panel.c) ---------------------- */
+
+const char *v850fake_ui_key(const char *name, bool down)
+{
+    V850KeyDef scratch;
+    const V850KeyDef *k = v850fake_key_lookup(name, &scratch);
+
+    return k ? v850fake_key_event(k, down) : "err unknown key";
+}
+
+const char *v850fake_ui_knob(const char *name, int steps)
+{
+    V850KnobDef scratch;
+    const V850KnobDef *k = v850fake_knob_lookup(name, &scratch);
+
+    return k ? v850fake_knob_turn(k, steps) : "err unknown knob";
 }

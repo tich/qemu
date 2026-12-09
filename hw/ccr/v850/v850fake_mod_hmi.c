@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <time.h>
 #include "v850fake_priv.h"
 #include "v850fake_vocab.h"
 #include "qemu/log.h"
@@ -137,7 +138,26 @@ static void hmi_queue_l3_burst(void)
             { 0x0b, 4 }, { 9, 0xc }, { 0x0a, 0x4e }, { 8, 0x1b }, { 0x14, 6 },
         };
         uint8_t r[0x68];
+        uint8_t rtc[17];
+        time_t now = time(NULL);
+        struct tm tm;
         int i;
+
+        /* Date/time (V850 FUN_000a28c0, first entry of the module-9 refresh list): 07 -> SysMgr
+         * op 0xb9 len 0x11. [0..1] year BE, month, day, hour, min, sec, 0 = the V850's clock
+         * ("LocalTime"); [8..14] the same minus the tz offset (log only); [15],[16] tz offset
+         * h/min. Host local time is used, tz offset 0 (the HMI shows the first group). */
+        localtime_r(&now, &tm);
+        memset(rtc, 0, sizeof(rtc));
+        rtc[0] = (tm.tm_year + 1900) >> 8;
+        rtc[1] = (tm.tm_year + 1900) & 0xff;
+        rtc[2] = tm.tm_mon + 1;
+        rtc[3] = tm.tm_mday;
+        rtc[4] = tm.tm_hour;
+        rtc[5] = tm.tm_min;
+        rtc[6] = tm.tm_sec;
+        memcpy(rtc + 8, rtc, 7);
+        hmi_script_add(V850FAKE_MOD_UNK07, V850FAKE_QNX_SYSMGR, 0xb9, rtc, sizeof(rtc));
 
         qemu_log("v850fake: PM L3 reached: queueing the V850 state burst (paced, one per idle slot)\n");
         hmi_script_add(V850FAKE_MOD_TUNER, V850FAKE_QNX_HMI_A, V850FAKE_IN_TUNER_TUNER_FREQ,

@@ -38,4 +38,9 @@ uint32_t v850fake_txrx(void *opaque, uint32_t val, int bits);
 /* Hooks the "v850in" chardev (if present) up to the key/knob injector (v850fake_input.c). */
 void v850fake_input_attach(DeviceState *dev);
 
+/* Same as the socket's `key NAME down|up` / `knob NAME +N|-N`, callable in-process (returns the
+ * reply text, "ok ..." or "err ..."). Only valid after v850fake_create(). */
+const char *v850fake_ui_key(const char *name, bool down);
+const char *v850fake_ui_knob(const char *name, int steps);
+
 #endif

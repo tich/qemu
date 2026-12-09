@@ -762,6 +762,19 @@ SRST
 ERST
 
     {
+        .name       = "ccr_panel_click",
+        .args_type  = "x:i,y:i,state:s?",
+        .params     = "x y [down|up]",
+        .help       = "CCR in-window panel: click at console pixel x,y (no state = tap)",
+        .cmd        = hmp_ccr_panel_click,
+    },
+
+SRST
+``ccr_panel_click`` *x* *y* [*down|up*]
+  Inject a click on the CCR control-panel strip (console pixel coordinates).
+ERST
+
+    {
         .name       = "mouse_set",
         .args_type  = "index:i",
         .params     = "index",

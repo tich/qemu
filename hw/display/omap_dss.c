@@ -98,6 +98,7 @@
 #include "ui/pixel_ops.h"
 #include "framebuffer.h"
 #include "hw/ccr/gles/gles_wire.h"
+#include "hw/ccr/panel/ccr_panel.h"
 #include "system/address-spaces.h"
 #include "system/physmem.h"
 
@@ -125,6 +126,9 @@ struct OmapDssState {
     uint32_t *gl_buf;
     uint32_t gl_w, gl_h, gl_seq;
     bool gl_valid;
+    /* in-window control panel strip (hw/ccr/panel): head-unit rows, and the surface it was drawn on */
+    int panel_top;
+    DisplaySurface *panel_surface;
 };
 
 #define DSS_SYSSTATUS           0x014
@@ -1055,6 +1059,10 @@ static bool omap_dss_compose(OmapDssState *s, DisplaySurface *surface,
     uint32_t cfg = s->regs[DISPC_CONFIG / 4], ga = s->regs[DISPC_GLOBAL_ALPHA / 4];
     int sw = surface_width(surface), sh = surface_height(surface);
     uint32_t *grow;
+
+    if (s->panel_top && s->panel_top < sh) {
+        sh = s->panel_top;              /* rows below belong to the control-panel strip */
+    }
     int i, x, y;
 
     if (!omap_dss_overlay_active(s)) {
@@ -1121,7 +1129,7 @@ static bool omap_dss_compose(OmapDssState *s, DisplaySurface *surface,
     return true;
 }
 
-static bool omap_dss_gfx_update(void *opaque)
+static bool omap_dss_gfx_update_screen(void *opaque)
 {
     OmapDssState *s = opaque;
     DisplaySurface *surface;
@@ -1208,8 +1216,12 @@ static bool omap_dss_gfx_update(void *opaque)
     height = ((size >> 16) & 0x7ff) + 1;
 
     surface = qemu_console_surface(s->con);
-    if (width != surface_width(surface) || height != surface_height(surface)) {
-        qemu_console_resize(s->con, width, height);
+    /* console = head-unit image + control-panel strip below it (0 rows if disabled) */
+    s->panel_top = ccr_panel_height() ? height : 0;
+    ccr_panel_set_geometry(width, s->panel_top);
+    if (width != surface_width(surface) ||
+        height + ccr_panel_height() != surface_height(surface)) {
+        qemu_console_resize(s->con, width, height + ccr_panel_height());
         surface = qemu_console_surface(s->con);
         s->invalidate = 1;
     }
@@ -1347,6 +1359,28 @@ static bool omap_dss_gfx_update(void *opaque)
     s->invalidate = 0;
 
     return true;
+}
+
+/* Head-unit image (above), then the control-panel strip below it when the surface has room. */
+static bool omap_dss_gfx_update(void *opaque)
+{
+    OmapDssState *s = opaque;
+    bool inv = s->invalidate;
+    bool ret = omap_dss_gfx_update_screen(opaque);
+    DisplaySurface *surface = qemu_console_surface(s->con);
+    int ph = ccr_panel_height(), top = s->panel_top;
+
+    if (ph && top && surface_height(surface) == top + ph && surface_width(surface) >= 1) {
+        bool d = ccr_panel_take_dirty();
+
+        if (d || inv || surface != s->panel_surface) {
+            ccr_panel_draw(surface_data(surface) + (size_t)top * surface_stride(surface),
+                           surface_stride(surface), surface_width(surface));
+            s->panel_surface = surface;
+            qemu_console_update(s->con, 0, top, surface_width(surface), ph);
+        }
+    }
+    return ret;
 }
 
 static void omap_dss_invalidate_display(void *opaque)
