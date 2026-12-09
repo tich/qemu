@@ -430,7 +430,7 @@ enum V850FakeKeyState {
  * GUI id is 0.  SWC_* are firm (FUN_000d88c0); the rest are best-guess placeholders. */
 enum V850FakeKeyCode {
     /* steering wheel, firm */
-    V850FAKE_KEY_SWC_VOL_UP_GUESS = 0x0e,  /* swc idx 5; GUI 13 (volume up/down are paired 12/13) */
+    V850FAKE_KEY_SWC_VOL_UP_GUESS = 0x0e,  /* swc idx 5; GUI 13 = SEEK+ (same code as the faceplate SEEK+) */
     V850FAKE_KEY_SWC_VOL_DOWN_GUESS = 0x0f,/* swc idx 6; GUI 12 */
     V850FAKE_KEY_SWC_SEEK_A = 0x39,        /* swc idx 0, media source only; GUI 46 */
     V850FAKE_KEY_SWC_SEEK_B = 0x3a,        /* swc idx 1, media source only; GUI 45 */
@@ -438,25 +438,36 @@ enum V850FakeKeyCode {
     V850FAKE_KEY_SWC_2 = 0x4d,             /* swc idx 2 (always sent, wake key); GUI 2 */
     V850FAKE_KEY_SWC_4 = 0x4e,             /* swc idx 4; GUI 1 */
 
-    /* faceplate, placeholders (see the block comment) */
-    V850FAKE_KEY_TEMP_L_UP = 0x04, V850FAKE_KEY_TEMP_L_DOWN = 0x05,
-    V850FAKE_KEY_TEMP_R_UP = 0x06, V850FAKE_KEY_TEMP_R_DOWN = 0x07,
-    V850FAKE_KEY_FAN_UP = 0x08, V850FAKE_KEY_FAN_DOWN = 0x09,
-    V850FAKE_KEY_TONE = 0x0a,              /* hold 700 ms */
-    V850FAKE_KEY_HOME = 0x0b,              /* wake key (FUN_00099632 sends 0x926 on its down) */
-    V850FAKE_KEY_AUTO = 0x10, V850FAKE_KEY_CLIMATE = 0x11,
-    V850FAKE_KEY_DEFROST_FRONT = 0x12, V850FAKE_KEY_DEFROST_REAR = 0x13,
-    V850FAKE_KEY_SEAT_L = 0x14, V850FAKE_KEY_SEAT_R = 0x15,
-    V850FAKE_KEY_ECO = 0x17,
-    V850FAKE_KEY_BACK = 0x18, V850FAKE_KEY_SOURCE = 0x19, V850FAKE_KEY_CONFIG = 0x1a,
-    V850FAKE_KEY_TUNE_PUSH = 0x1d,
-    V850FAKE_KEY_FAV = 0x1e, V850FAKE_KEY_MUTE = 0x1f,
-    V850FAKE_KEY_AS = 0x22, V850FAKE_KEY_INFO = 0x23,
-    V850FAKE_KEY_POWER = 0x24,             /* VOL push; hold 500 ms, wake key */
-    V850FAKE_KEY_PLAY_PAUSE = 0x27,
-    V850FAKE_KEY_TP = 0x3d,
-    V850FAKE_KEY_SEEK_DOWN = 0x42, V850FAKE_KEY_SEEK_UP = 0x43,
-    V850FAKE_KEY_PHONE = 0x45,             /* wake key */
+    /* faceplate: decoded from the GUI key table (Gui::onGuiKeyEvent 0x13df10, table 0x125d884;
+     * scratchpad prox/gui_keymap_notes.md), 2026-12-09.  Code = index+4 of hmi_key_to_gui. */
+    V850FAKE_KEY_CONFIG = 0x0a,            /* GUI 20 */
+    V850FAKE_KEY_INFO = 0x0b,              /* GUI 23 */
+    V850FAKE_KEY_SEEK_UP = 0x0e,           /* GUI 13 (same code as swc vol-up above: SEEK+) */
+    V850FAKE_KEY_SEEK_DOWN = 0x0f,         /* GUI 12 */
+    V850FAKE_KEY_BACK = 0x15,              /* GUI 11 */
+    V850FAKE_KEY_PHONE = 0x1d,             /* GUI 21 */
+    V850FAKE_KEY_EJECT = 0x24,             /* GUI 26, CDEject */
+    V850FAKE_KEY_MUTE = 0x27,              /* GUI 62 */
+    V850FAKE_KEY_AS = 0x3d,                /* GUI 25 */
+    V850FAKE_KEY_POWER = 0x4d,             /* GUI 2, TogglePower (VOL/PWR push) */
+    V850FAKE_KEY_TUNE_PUSH = 0x4e,         /* GUI 1, "select" */
+    V850FAKE_KEY_PLAY_PAUSE = 0x4f,        /* GUI 28 */
+    V850FAKE_KEY_TONE = 0x5c,              /* GUI 22 */
+    V850FAKE_KEY_FAV = 0x5d,               /* GUI 27 */
+    V850FAKE_KEY_TP = 0x60,                /* GUI 24 */
+    V850FAKE_KEY_ECO = 0x67,               /* GUI 54 */
+    V850FAKE_KEY_HOME = 0x68,              /* GUI 61 */
+    V850FAKE_KEY_SOURCE = 0x69,            /* GUI 60 */
+    /* climate keys have NO GUI key id (HVAC state reaches HMI_AL as status events, not 0x8a
+     * frames); code 0x42 is dropped by HMI_AL (GUI id 0), so the panel buttons are inert. */
+    V850FAKE_KEY_NOP = 0x42,
+    V850FAKE_KEY_TEMP_L_UP = 0x42, V850FAKE_KEY_TEMP_L_DOWN = 0x42,
+    V850FAKE_KEY_TEMP_R_UP = 0x42, V850FAKE_KEY_TEMP_R_DOWN = 0x42,
+    V850FAKE_KEY_FAN_UP = 0x42, V850FAKE_KEY_FAN_DOWN = 0x42,
+    V850FAKE_KEY_AUTO = 0x42, V850FAKE_KEY_CLIMATE = 0x42,
+    V850FAKE_KEY_DEFROST_FRONT = 0x42, V850FAKE_KEY_DEFROST_REAR = 0x42,
+    V850FAKE_KEY_SEAT_L = 0x42, V850FAKE_KEY_SEAT_R = 0x42,
+    V850FAKE_KEY_DIAG = 0x5b,              /* VERIFIED on the VM (2026-12-09): opens 'Diagnostics Mode Main Menu' (GUI id 51); V850 FUN_000b9be6 also sends 0x5b down+up on power event 0x2510 */
 };
 
 /* Encoder ids of the 0x8b frame (tables 0x10f9cc/0x10f9fc) and the GUI rotary id HMI_AL gives them. */
