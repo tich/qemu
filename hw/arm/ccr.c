@@ -48,6 +48,7 @@
 #include "system/system.h"
 #include "hw/ccr/p17/char-p17fake.h"
 #include "hw/ccr/v850/v850fake.h"
+#include "hw/ccr/gles/gles_dev.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/omap.h"
 #include "hw/arm/machines-qom.h"
@@ -255,6 +256,13 @@ static void ccr_init(MachineState *machine)
     DeviceState *ccr_touch = qdev_new(TYPE_CCR_TOUCH);
     CCR_TOUCH(ccr_touch)->p17fake_chr = p17fake_chr;
     sysbus_realize_and_unref(SYS_BUS_DEVICE(ccr_touch), &error_fatal);
+
+    /* Guest-side GLES command device (see hw/ccr/gles/gles_dev.h). */
+    {
+        DeviceState *gles = qdev_new(TYPE_CCR_GLES);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(gles), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(gles), 0, CCR_GLES_MMIO_BASE);
+    }
 
     omap3_mmc_attach(s->cpu->omap3_mmc[0], blk_by_legacy_dinfo(dsd), 0, 0);
 
