@@ -270,6 +270,29 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
         qemu_mutex_unlock(&gh_lock);
         return -1;
     }
+    if (gh_trace > 0) {     /* per-client op counters, dumped every 500 commands */
+        static uint32_t hist_client[8], hist_n[8][128], hist_tot[8];
+        int k;
+
+        for (k = 0; k < 7 && hist_client[k] && hist_client[k] != client; k++) {
+        }
+        hist_client[k] = client;
+        if (op < 128) {
+            hist_n[k][op]++;
+        }
+        if (++hist_tot[k] % 500 == 0 || op == GLH_SNAPSHOT) {
+            char buf[1024];
+            int o = 0, j;
+
+            for (j = 0; j < 128 && o < 1000; j++) {
+                if (hist_n[k][j]) {
+                    o += snprintf(buf + o, sizeof(buf) - o, " %d:%u", j, hist_n[k][j]);
+                }
+            }
+            qemu_log("gles_host: client 0x%x ops(%u)%s%s\n", client, hist_tot[k], buf,
+                     op == GLH_SNAPSHOT ? " [SNAPSHOT]" : "");
+        }
+    }
     switch (op) {
     case GLH_NOP:
         break;

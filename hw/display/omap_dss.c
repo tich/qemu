@@ -120,6 +120,7 @@ struct OmapDssState {
     MemoryRegionSection fbsection;
     QemuConsole *con;
     int invalidate;
+    bool vid_was_on;
 };
 
 #define DSS_SYSSTATUS           0x014
@@ -493,6 +494,92 @@ static void omap_dss_load_clut(OmapDssState *s, uint32_t *clut, int n)
     }
 }
 
+
+/*
+ * VID1/VID2 overlay pipelines.  Register offsets (from the DSS base, like the GFX ones above):
+ * BA0, POSITION (x | y << 16), SIZE ((w-1) | (h-1) << 16), ATTRIBUTES (bit0 enable,
+ * bits 4:1 format), ROW_INC, PIXEL_INC.  Pipelines stack GFX < VID1 < VID2 and are drawn
+ * opaque (no colour key / alpha blender / scaling / YUV yet -- a layer needing those is
+ * logged once and skipped).
+ */
+static const struct { uint32_t ba0, pos, size, attr, rowinc, pixinc; } omap_dss_vid[2] = {
+    { 0x4bc, 0x4c4, 0x4c8, 0x4cc, 0x4d8, 0x4dc },
+    { 0x54c, 0x554, 0x558, 0x55c, 0x568, 0x56c },
+};
+
+static bool omap_dss_vid_enabled(OmapDssState *s, int i)
+{
+    return (s->regs[DISPC_CONTROL / 4] & 1) && (s->regs[omap_dss_vid[i].attr / 4] & 1);
+}
+
+/* Draw video pipeline i over the console surface.  Returns true if anything was drawn. */
+static bool omap_dss_vid_draw(OmapDssState *s, int i, DisplaySurface *surface)
+{
+    uint32_t attr = s->regs[omap_dss_vid[i].attr / 4];
+    uint32_t size = s->regs[omap_dss_vid[i].size / 4];
+    uint32_t pos = s->regs[omap_dss_vid[i].pos / 4];
+    uint32_t rowinc = s->regs[omap_dss_vid[i].rowinc / 4];
+    uint32_t pixinc = s->regs[omap_dss_vid[i].pixinc / 4];
+    int format = (attr >> 1) & 0xf;
+    int w = (size & 0x7ff) + 1, h = ((size >> 16) & 0x7ff) + 1;
+    int x0 = pos & 0x7ff, y0 = (pos >> 16) & 0x7ff;
+    int sw = surface_width(surface), sh = surface_height(surface);
+    int bpp, y, x;
+    hwaddr base = s->regs[omap_dss_vid[i].ba0 / 4];
+    uint32_t step;
+    uint8_t *row, *dst = surface_data(surface);
+    static uint32_t warned;
+
+    switch (format) {
+    case 0x4: case 0x5: case 0x6: bpp = 2; break;
+    case 0x9: bpp = 3; break;
+    case 0x8: case 0xc: case 0xd: case 0xe: bpp = 4; break;
+    default:
+        if (!(warned & (1u << i))) {
+            warned |= 1u << i;
+            qemu_log_mask(LOG_UNIMP, "omap_dss: VID%d format 0x%x not composited\n",
+                          i + 1, format);
+        }
+        return false;
+    }
+    if (attr & 0x60 || (pixinc && pixinc != 1)) {   /* RESIZEENABLE / non-contiguous */
+        if (!(warned & (0x10u << i))) {
+            warned |= 0x10u << i;
+            qemu_log_mask(LOG_UNIMP, "omap_dss: VID%d resize/pixinc not supported\n", i + 1);
+        }
+    }
+    step = w * bpp + (rowinc > 1 ? rowinc - 1 : 0);
+    row = g_malloc(w * bpp);
+    for (y = 0; y < h && y0 + y < sh; y++) {
+        uint32_t *d = (uint32_t *)(dst + (y0 + y) * surface_stride(surface)) + x0;
+        int n = MIN(w, sw - x0);
+
+        if (x0 >= sw) {
+            break;
+        }
+        physical_memory_read(base + (hwaddr)y * step, row, w * bpp);
+        for (x = 0; x < n; x++) {
+            uint8_t r, g, b;
+            const uint8_t *p = row + x * bpp;
+
+            switch (format) {
+            case 0x4: { uint16_t v = lduw_le_p(p);
+                        r = (v >> 4) & 0xf0; g = v & 0xf0; b = (v << 4) & 0xf0; break; }
+            case 0x5: { uint16_t v = lduw_le_p(p);          /* ARGB 4444 */
+                        r = (v >> 4) & 0xf0; g = v & 0xf0; b = (v << 4) & 0xf0; break; }
+            case 0x6: { uint16_t v = lduw_le_p(p);
+                        r = (v >> 8) & 0xf8; g = (v >> 3) & 0xfc; b = (v << 3) & 0xf8; break; }
+            case 0x9: b = p[0]; g = p[1]; r = p[2]; break;
+            case 0xd: case 0xe: r = p[3]; g = p[2]; b = p[1]; break;
+            default:  b = p[0]; g = p[1]; r = p[2]; break;      /* 0x8, 0xc */
+            }
+            d[x] = rgb_to_pixel32(r, g, b);
+        }
+    }
+    g_free(row);
+    return true;
+}
+
 static bool omap_dss_gfx_update(void *opaque)
 {
     OmapDssState *s = opaque;
@@ -612,11 +699,36 @@ static bool omap_dss_gfx_update(void *opaque)
                                           height, step);
     }
 
+    {   /* a video pipeline turning off must restore the graphics layer underneath */
+        bool vid_on = omap_dss_vid_enabled(s, 0) || omap_dss_vid_enabled(s, 1);
+
+        if (vid_on != s->vid_was_on) {
+            s->invalidate = 1;
+            s->vid_was_on = vid_on;
+        }
+        if (vid_on) {
+            s->invalidate = 1;      /* redraw GFX, then overlay: the overlays are CPU-drawn */
+        }
+    }
     first = 0;
     framebuffer_update_display(surface, &s->fbsection, width, height,
                                step, linesize, 0, s->invalidate,
                                draw_line, clut, &first, &last);
 
+    {
+        bool drew = false;
+        int i;
+
+        for (i = 0; i < 2; i++) {
+            if (omap_dss_vid_enabled(s, i)) {
+                drew |= omap_dss_vid_draw(s, i, surface);
+            }
+        }
+        if (drew) {
+            first = 0;
+            last = height - 1;
+        }
+    }
     if (first >= 0) {
         qemu_console_update(s->con, 0, first, width, last - first + 1);
     }
