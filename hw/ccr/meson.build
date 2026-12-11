@@ -2,4 +2,5 @@
 subdir('v850')
 subdir('p17')
 subdir('gles')
+subdir('hostfs')
 subdir('panel')

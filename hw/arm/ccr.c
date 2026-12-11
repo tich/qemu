@@ -49,6 +49,7 @@
 #include "hw/ccr/p17/char-p17fake.h"
 #include "hw/ccr/v850/v850fake.h"
 #include "hw/ccr/gles/gles_dev.h"
+#include "hw/ccr/hostfs/hostfs_dev.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/omap.h"
 #include "hw/arm/machines-qom.h"
@@ -59,6 +60,7 @@
 #include "system/blockdev.h"
 #include "system/address-spaces.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/qdev-properties.h"
 #include "ui/console.h"
 #include "hw/ccr/panel/ccr_panel.h"
 
@@ -73,6 +75,39 @@ struct ccr_s {
     struct omap_mpu_state_s *cpu;
     void *twl4030;
 };
+
+/* Machine options: -M ccr,hostfs=<dir>[,hostfs-readonly=on] */
+typedef struct CcrMachineState {
+    MachineState parent_obj;
+    char *hostfs_dir;
+    bool hostfs_readonly;
+} CcrMachineState;
+
+#define TYPE_CCR_MACHINE MACHINE_TYPE_NAME("ccr")
+OBJECT_DECLARE_SIMPLE_TYPE(CcrMachineState, CCR_MACHINE)
+
+static char *ccr_get_hostfs(Object *obj, Error **errp)
+{
+    return g_strdup(CCR_MACHINE(obj)->hostfs_dir);
+}
+
+static void ccr_set_hostfs(Object *obj, const char *value, Error **errp)
+{
+    CcrMachineState *cms = CCR_MACHINE(obj);
+
+    g_free(cms->hostfs_dir);
+    cms->hostfs_dir = g_strdup(value);
+}
+
+static bool ccr_get_hostfs_ro(Object *obj, Error **errp)
+{
+    return CCR_MACHINE(obj)->hostfs_readonly;
+}
+
+static void ccr_set_hostfs_ro(Object *obj, bool value, Error **errp)
+{
+    CCR_MACHINE(obj)->hostfs_readonly = value;
+}
 
 /*
  * Feeds the QEMU display window's mouse/touch events into chardev-
@@ -302,6 +337,25 @@ static void ccr_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(gles), 0, CCR_GLES_MMIO_BASE);
     }
 
+    /*
+     * Optional paravirtual host-directory export (hw/ccr/hostfs/
+     * hostfs_dev.h), only when -M ccr,hostfs=<dir> is given. Not real
+     * CCR hardware: the guest needs ccr-dev's guest/hostfs resource
+     * manager to mount it.
+     */
+    {
+        CcrMachineState *cms = CCR_MACHINE(machine);
+
+        if (cms->hostfs_dir && cms->hostfs_dir[0]) {
+            DeviceState *hfs = qdev_new(TYPE_CCR_HOSTFS);
+
+            qdev_prop_set_string(hfs, "dir", cms->hostfs_dir);
+            qdev_prop_set_bit(hfs, "readonly", cms->hostfs_readonly);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(hfs), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(hfs), 0, HOSTFS_MMIO_BASE);
+        }
+    }
+
     omap3_mmc_attach(s->cpu->omap3_mmc[0], blk_by_legacy_dinfo(dsd), 0, 0);
 
     /*
@@ -378,11 +432,20 @@ static void ccr_machine_class_init(ObjectClass *oc, const void *data)
      */
     mc->ignore_memory_transaction_failures = false;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
+
+    object_class_property_add_str(oc, "hostfs", ccr_get_hostfs, ccr_set_hostfs);
+    object_class_property_set_description(oc, "hostfs",
+        "Host directory exported to the guest via the paravirtual ccr-hostfs device");
+    object_class_property_add_bool(oc, "hostfs-readonly", ccr_get_hostfs_ro,
+                                   ccr_set_hostfs_ro);
+    object_class_property_set_description(oc, "hostfs-readonly",
+        "Export the hostfs directory read-only");
 }
 
 static const TypeInfo ccr_machine_type = {
-    .name = MACHINE_TYPE_NAME("ccr"),
+    .name = TYPE_CCR_MACHINE,
     .parent = TYPE_MACHINE,
+    .instance_size = sizeof(CcrMachineState),
     .class_init = ccr_machine_class_init,
     .interfaces = arm_machine_interfaces,
 };
