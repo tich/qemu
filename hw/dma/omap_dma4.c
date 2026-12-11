@@ -30,14 +30,14 @@
  * handling, which is exact for the linear 1D transfers every consumer
  * in this tree actually performs.
  *
- * Known limitation: CCR's SYNC field is modeled as 6 bits (bits[4:0]
- * plus bit 23 as the 6th bit, a widely-referenced historical Linux
- * omap-dma convention), covering sync numbers 0-63. That's enough for
- * every sync source this port actually triggers (MMC1 TX/RX are 61/62),
- * but OMAP3XXX_DMA_* in hw/arm/omap.h enumerates sync numbers up to 82
- * for peripherals (e.g. MMC3, USB) nothing in this tree drives yet --
- * if one of those is ever wired up, this encoding would need checking
- * against the real TRM first.
+ * CCR's sync number is 7 bits: DMA4_CCRi[4:0] SYNCHRO_CONTROL plus
+ * DMA4_CCRi[20:19] SYNCHRO_CONTROL_UPPER as bits 6:5 (TRM SPRUGR0C,
+ * sDMA chapter: "SYNCHRO_CONTROL_UPPER ... Two MSBs"), i.e. sync numbers
+ * 0-127. Sync numbers are the TRM's S_DMA_n request index + 1: MMC1
+ * TX/RX = 61/62, MMC3 TX/RX (S_DMA_76/77) = 77/78 -- the latter is what
+ * the CCR's second devb-mmcsd (data flash, dma=77,78) uses. Until
+ * 2026-12-11 only bit 19 was decoded (6-bit field), which made 77/78
+ * unselectable and MMC3 DMA dead.
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -88,7 +88,7 @@
 
 #define CCR_ENABLE          (1 << 7)
 #define CCR_SYNC_LO_MASK    0x1f          /* bits[4:0] */
-#define CCR_SYNC_HI         (1 << 19)     /* sync bit 5 -- empirically
+#define CCR_SYNC_HI         (3 << 19)     /* sync bits 6:5 (SYNCHRO_CONTROL_UPPER); bit 19 = sync bit 5 -- empirically
                                            * confirmed against real MLO
                                            * output: CCR=0x010c40be (bit19
                                            * set, SYNC[4:0]=30) selects
@@ -208,7 +208,7 @@ typedef struct Omap3SDMAState {
 
 static int omap3_sdma_channel_sync(const Omap3SDMAChannel *c)
 {
-    return (c->ccr & CCR_SYNC_LO_MASK) | ((c->ccr & CCR_SYNC_HI) ? 0x20 : 0);
+    return (c->ccr & CCR_SYNC_LO_MASK) | (((c->ccr >> 19) & 3) << 5);
 }
 
 static unsigned omap3_sdma_elem_size(const Omap3SDMAChannel *c)
