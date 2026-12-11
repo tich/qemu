@@ -44,6 +44,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "system/system.h"
 #include "hw/ccr/p17/char-p17fake.h"
@@ -76,11 +77,27 @@ struct ccr_s {
     void *twl4030;
 };
 
-/* Machine options: -M ccr,hostfs=<dir>[,hostfs-readonly=on] */
+/*
+ * Machine options: -M ccr,hostfs=<dir>[,hostfs-readonly=on][,variant=N][,hwrev=N]
+ *
+ * variant/hwrev (0-15 each) are the board-strap values the guest's
+ * /proc/boot/hwid reads from GPIO2 input pins and turns into
+ * MY/RADIO_TYPE/DATA_FLASH/RAM_SIZE/HW_REVISION (startup_ccr.sh sources
+ * its output). Decoded from hwid (investigations LOG 2026-12-11 (4)):
+ *   variant bit0..3 = flat GPIO lines 36, 37, 38, 45
+ *   hwrev   bit0..3 = flat GPIO lines 39, 40, 42, 46
+ * Default 0/0 = "MY=12 RADIO_TYPE=ECR DATA_FLASH=FALSE" (all pins low, the
+ * historical behaviour). variant=5,hwrev=0 = MY13 CCR with data flash,
+ * 256 MB, HW_REVISION=SAMPLE. Any DATA_FLASH=TRUE variant needs a second
+ * SD image (-drive if=sd,index=1) carrying partition type 183 (QNX6),
+ * or startup_ccr.sh's MOUNT_DATA_FLASH gives up and shuts the guest down.
+ */
 typedef struct CcrMachineState {
     MachineState parent_obj;
     char *hostfs_dir;
     bool hostfs_readonly;
+    uint8_t variant;
+    uint8_t hwrev;
 } CcrMachineState;
 
 #define TYPE_CCR_MACHINE MACHINE_TYPE_NAME("ccr")
@@ -107,6 +124,35 @@ static bool ccr_get_hostfs_ro(Object *obj, Error **errp)
 static void ccr_set_hostfs_ro(Object *obj, bool value, Error **errp)
 {
     CCR_MACHINE(obj)->hostfs_readonly = value;
+}
+
+static void ccr_get_strap(Object *obj, Visitor *v, const char *name,
+                          void *opaque, Error **errp)
+{
+    CcrMachineState *cms = CCR_MACHINE(obj);
+    uint8_t val = !strcmp(name, "variant") ? cms->variant : cms->hwrev;
+
+    visit_type_uint8(v, name, &val, errp);
+}
+
+static void ccr_set_strap(Object *obj, Visitor *v, const char *name,
+                          void *opaque, Error **errp)
+{
+    CcrMachineState *cms = CCR_MACHINE(obj);
+    uint8_t val;
+
+    if (!visit_type_uint8(v, name, &val, errp)) {
+        return;
+    }
+    if (val > 15) {
+        error_setg(errp, "%s must be 0..15", name);
+        return;
+    }
+    if (!strcmp(name, "variant")) {
+        cms->variant = val;
+    } else {
+        cms->hwrev = val;
+    }
 }
 
 /*
@@ -375,6 +421,25 @@ static void ccr_init(MachineState *machine)
         omap3_mmc_attach(s->cpu->omap3_mmc[2], blk_by_legacy_dinfo(dsd1), 0, 0);
     }
 
+    /*
+     * Board straps read by the guest's hwid (see CcrMachineState).
+     * omap2_gpio_set() only latches the input level; module reset leaves
+     * inputs alone, so setting them once here survives system reset.
+     */
+    {
+        static const int variant_pins[4] = { 36, 37, 38, 45 };
+        static const int hwrev_pins[4] = { 39, 40, 42, 46 };
+        CcrMachineState *cms = CCR_MACHINE(machine);
+        int i;
+
+        for (i = 0; i < 4; i++) {
+            qemu_set_irq(qdev_get_gpio_in(s->cpu->gpio, variant_pins[i]),
+                         (cms->variant >> i) & 1);
+            qemu_set_irq(qdev_get_gpio_in(s->cpu->gpio, hwrev_pins[i]),
+                         (cms->hwrev >> i) & 1);
+        }
+    }
+
     s->twl4030 = twl4030_init(omap_i2c_bus(s->cpu->i2c[0]),
                               qdev_get_gpio_in(DEVICE(s->cpu->ih[0]),
                                                OMAP_INT_3XXX_SYS_NIRQ),
@@ -440,6 +505,14 @@ static void ccr_machine_class_init(ObjectClass *oc, const void *data)
                                    ccr_set_hostfs_ro);
     object_class_property_set_description(oc, "hostfs-readonly",
         "Export the hostfs directory read-only");
+    object_class_property_add(oc, "variant", "uint8", ccr_get_strap,
+                              ccr_set_strap, NULL, NULL);
+    object_class_property_set_description(oc, "variant",
+        "Board variant strap read by the guest's hwid (0-15; 5 = MY13 CCR with data flash)");
+    object_class_property_add(oc, "hwrev", "uint8", ccr_get_strap,
+                              ccr_set_strap, NULL, NULL);
+    object_class_property_set_description(oc, "hwrev",
+        "Board hardware-revision strap read by the guest's hwid (0-15; 0 = SAMPLE)");
 }
 
 static const TypeInfo ccr_machine_type = {
