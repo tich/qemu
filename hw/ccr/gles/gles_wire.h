@@ -87,6 +87,11 @@ enum GlhOp {
     GLH_FRAMEBUFFER_RENDERBUFFER,       /* a0=target a1=attach a2=rbtarget a3=rb */
     GLH_CHECK_FRAMEBUFFER_STATUS,       /* a0=target ret=status */
     GLH_READ_PIXELS,                    /* a0=x a1=y a2=w a3=h a4=fmt a5=type out=pixels */
+    GLH_DISCONNECT,     /* this client is done presenting: drop its compositor layer now
+                         * (sent by the guest shim on window-surface destroy; does not
+                         * affect its GL context/object namespace, only c->snap). Appended
+                         * at the end, not inserted earlier, so it never renumbers (and so
+                         * breaks ABI with) any already-compiled guest binary's opcodes. */
 };
 
 /* Header of one client-memory vertex attribute record inside a draw blob.

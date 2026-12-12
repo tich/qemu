@@ -31,6 +31,34 @@ typedef struct GhClient {
     uint32_t nsnaps;
 } GhClient;
 
+/*
+ * There is no guest<->host "connection" to notice closing here: `client` is
+ * just a guest pid number baked into each command by the MMIO device
+ * (gles_dev.c) -- no fd, socket, or resmgr handle whose closure this code
+ * could observe, and no timeout is viable either: a client's layer must
+ * drop out of gh_compose() (by clearing c->snap -- the SAME thing
+ * GLH_SNAPSHOT allocates -- back to NULL; compositing eligibility is still
+ * just "c->snap != NULL", unchanged from the original design) when it's
+ * actually gone, but elapsed-time-since-last-command cannot tell "gone"
+ * apart from "alive but idle" -- tried an absolute silence threshold here
+ * (tried both 2s and a supposedly-safe 10s) and BOTH misfired within
+ * seconds of a completely ordinary boot, before any test client even ran:
+ * HMI and MM_AnimationServiceUnified each submit a couple of frames right
+ * at boot and then go fully quiet (matching the LOG (19)/(20) finding that
+ * HMI doesn't redraw on its own), so any finite timeout here eventually
+ * guillotines their layer too, leaving gh_compose with no base at all and
+ * a corrupted (1x197) display -- confirmed live, not theoretical. So the
+ * ONLY mechanism here is now GLH_DISCONNECT: an explicit op the guest-side
+ * shim (libs/gles/libEGL.c's eglDestroySurface) sends on every window-
+ * surface destroy. That's instant, reliable, and zero timing assumptions --
+ * and it's what actually matters for the real design, since an app that
+ * takes over the display always controls its own clean exit. A SIGKILL/
+ * crash cannot be recovered from by this device model at all (the dead
+ * process never gets to send it, and there's no safe time-based fallback,
+ * per the above) -- that is a real, open limitation, not solved here.
+ * See LOG.md 2026-12-11 (20)/(21).
+ */
+
 static QemuMutex gh_lock;
 static GOnce gh_once = G_ONCE_INIT;
 static GPtrArray *gh_clients;   /* GhClient*, in order of first sight */
@@ -321,6 +349,14 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
         if (!(c->nsnaps % 60)) {
             GH_TRACE("client %#x: %u snapshots (%ux%u)\n", client, c->nsnaps,
                      c->w, c->h);
+        }
+        break;
+    case GLH_DISCONNECT:
+        if (c->snap) {
+            g_free(c->snap);
+            c->snap = NULL;
+            gh_global_seq++;
+            GH_TRACE("client %#x: disconnected (layer dropped)\n", client);
         }
         break;
     case GLH_PRESENT:
@@ -708,14 +744,27 @@ static size_t gh_compose(uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h)
     return n;
 }
 
+/*
+ * GLH_DISCONNECT already bumps gh_global_seq itself, so a disconnecting
+ * client's layer drops out on the very next poll without needing this.
+ * Kept as a cheap, harmless belt-and-suspenders recompose on a short timer
+ * regardless of gh_global_seq, in case some future path changes a client's
+ * state without bumping it.
+ */
+#define GH_FORCE_RECOMPOSE_US (250 * 1000)
+static int64_t gh_last_forced_us;
+
 size_t gles_host_take_frame(uint32_t *last_seq, uint8_t *dst, size_t cap,
                             uint32_t *w, uint32_t *h)
 {
     size_t n = 0;
+    int64_t now;
 
     g_once(&gh_once, gh_init_once, NULL);
     qemu_mutex_lock(&gh_lock);
-    if (gh_global_seq != *last_seq) {
+    now = g_get_monotonic_time();
+    if (gh_global_seq != *last_seq || now - gh_last_forced_us > GH_FORCE_RECOMPOSE_US) {
+        gh_last_forced_us = now;
         n = gh_compose(dst, cap, w, h);
         if (n) {
             *last_seq = gh_global_seq;
