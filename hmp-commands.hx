@@ -775,6 +775,21 @@ SRST
 ERST
 
     {
+        .name       = "ccr_touch",
+        .args_type  = "x:i,y:i,state:s?",
+        .params     = "x y [down|up]",
+        .help       = "CCR: touch the head-unit screen at pixel x,y via the real P17 path (no state = tap)",
+        .cmd        = hmp_ccr_touch,
+    },
+
+SRST
+``ccr_touch`` *x* *y* [*down|up*]
+  Inject a touchscreen press at head-unit pixel coordinates (0..799, 0..479)
+  through the P17 touch controller model. Without a state it taps (release
+  after 300 ms of virtual time).
+ERST
+
+    {
         .name       = "mouse_set",
         .args_type  = "index:i",
         .params     = "index",

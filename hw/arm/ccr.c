@@ -64,6 +64,10 @@
 #include "hw/core/qdev-properties.h"
 #include "ui/console.h"
 #include "hw/ccr/panel/ccr_panel.h"
+#include "monitor/monitor.h"
+#include "monitor/hmp.h"
+#include "qobject/qdict.h"
+#include "qemu/timer.h"
 
 /*
  * RAM sizing: not yet confirmed from a real memory map/config file --
@@ -250,11 +254,59 @@ static const QemuInputHandler ccr_touch_handler = {
     .sync = ccr_touch_sync,
 };
 
+/*
+ * HMP "ccr_touch X Y [down|up]": scripted touch at head-unit pixel X,Y
+ * (0..799, 0..479), injected at exactly the point a real click in the
+ * display window enters (p17fake's touch state, same 0..255 scaling as
+ * ccr_touch_sync()) -- so it exercises the whole real chain P17 -> SS_TSI
+ * -> HMI_AL -> /eMsgBoxIDGui, unlike posting onto the guest queue
+ * directly. No state = tap: press now, release 300 ms of virtual time
+ * later (long enough for SS_TSI's poll to see the press).
+ */
+static CCRTouchState *ccr_touch_dev;
+static QEMUTimer *ccr_touch_release_timer;
+static uint8_t ccr_touch_inj_x, ccr_touch_inj_y;
+
+static void ccr_touch_release_cb(void *opaque)
+{
+    CCRTouchState *s = opaque;
+
+    p17fake_chr_touch_event(s->p17fake_chr, false, ccr_touch_inj_x, ccr_touch_inj_y);
+}
+
+void hmp_ccr_touch(Monitor *mon, const QDict *qdict)
+{
+    int x = qdict_get_int(qdict, "x"), y = qdict_get_int(qdict, "y");
+    const char *st = qdict_get_try_str(qdict, "state");
+
+    if (!ccr_touch_dev) {
+        monitor_printf(mon, "no ccr-touch device\n");
+        return;
+    }
+    x = x < 0 ? 0 : x > 799 ? 799 : x;
+    y = y < 0 ? 0 : y > 479 ? 479 : y;
+    ccr_touch_inj_x = (uint8_t)(x * 255 / 800);
+    ccr_touch_inj_y = (uint8_t)(y * 255 / 480);
+    ccr_panel_cursor_set(x, y);
+    if (st && !strcmp(st, "up")) {
+        p17fake_chr_touch_event(ccr_touch_dev->p17fake_chr, false, ccr_touch_inj_x, ccr_touch_inj_y);
+    } else {
+        p17fake_chr_touch_event(ccr_touch_dev->p17fake_chr, true, ccr_touch_inj_x, ccr_touch_inj_y);
+        if (!st || strcmp(st, "down")) {
+            timer_mod(ccr_touch_release_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 300);
+        }
+    }
+    monitor_printf(mon, "ok (p17 %u,%u)\n", ccr_touch_inj_x, ccr_touch_inj_y);
+}
+
 static void ccr_touch_realize(DeviceState *dev, Error **errp)
 {
     CCRTouchState *s = CCR_TOUCH(dev);
 
     s->hs = qemu_input_handler_register(dev, &ccr_touch_handler);
+    ccr_touch_dev = s;
+    ccr_touch_release_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ccr_touch_release_cb, s);
 }
 
 static void ccr_touch_unrealize(DeviceState *dev)
