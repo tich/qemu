@@ -97,6 +97,19 @@ typedef struct P17FakeChardev {
     bool touch_down;
     uint8_t touch_x;
     uint8_t touch_y;
+    /*
+     * Press latch (2026-12-13): a press that no 0x10 poll has reported
+     * yet (press_unseen) keeps being reported even if the input side has
+     * already released (release_held), so the release goes out on the
+     * poll AFTER the press. Without it a tap shorter than SS_TSI's poll
+     * gap -- seen live under guest load: whole taps vanished before
+     * /eMsgBoxIDGui -- was never seen at all. last_count tracks what the
+     * previous reply said, for the edge log lines below.
+     */
+    bool press_unseen;
+    bool release_held;
+    uint8_t last_count;
+    uint32_t polls;
 
     /*
      * The display link's own wake/sleep state, driven by
@@ -202,6 +215,20 @@ static void p17fake_build_reply10(P17FakeChardev *s, uint8_t *out)
     out[4] = s->touch_down ? 1 : 0; /* live touch-point count */
     out[5] = s->touch_x;
     out[6] = s->touch_y;
+    s->polls++;
+    if (out[4] != s->last_count) {
+        qemu_log("p17fake: touch %s reported to SS_TSI at (%u,%u), poll %u, t=%" PRId64 " ms\n",
+                 out[4] ? "PRESS" : "release", s->touch_x, s->touch_y, s->polls,
+                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        s->last_count = out[4];
+    }
+    if (out[4]) {
+        s->press_unseen = false;
+        if (s->release_held) {          /* input already let go: release on the next poll */
+            s->release_held = false;
+            s->touch_down = false;
+        }
+    }
     out[7] = 0x00; /* unused/unobserved */
     out[8] = 0x00; /* unused/unobserved */
     sum = p17fake_checksum(out, 9);
@@ -579,7 +606,18 @@ void p17fake_chr_touch_event(Chardev *chr, bool down, uint8_t x, uint8_t y)
 {
     P17FakeChardev *s = P17FAKE_CHARDEV(chr);
 
-    s->touch_down = down;
+    if (down) {
+        if (!s->touch_down) {
+            s->press_unseen = true;
+        }
+        s->release_held = false;
+        s->touch_down = true;
+    } else if (s->touch_down && s->press_unseen && !getenv("CCR_P17_NOLATCH")) {
+        s->release_held = true;          /* keep the press until a poll has seen it */
+        return;                          /* and keep the press's X/Y */
+    } else {
+        s->touch_down = false;
+    }
     s->touch_x = x;
     s->touch_y = y;
 }
