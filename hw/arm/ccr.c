@@ -51,6 +51,7 @@
 #include "hw/ccr/v850/v850fake.h"
 #include "hw/ccr/gles/gles_dev.h"
 #include "hw/ccr/hostfs/hostfs_dev.h"
+#include "hw/ccr/audio/ccr_audio_dev.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/omap.h"
 #include "hw/arm/machines-qom.h"
@@ -463,6 +464,21 @@ static void ccr_init(MachineState *machine)
     }
 
     /*
+     * Guest PCM output device (see hw/ccr/audio/ccr_audio_dev.h): HLE audio,
+     * same transport as ccr-gles. Uses -M ccr,audiodev=<id> if given, else
+     * QEMU's default backend, opened only on the guest's first stream.
+     */
+    {
+        DeviceState *aud = qdev_new(TYPE_CCR_AUDIO);
+
+        if (machine->audiodev) {
+            qdev_prop_set_string(aud, "audiodev", machine->audiodev);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(aud), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(aud), 0, CCR_AUDIO_MMIO_BASE);
+    }
+
+    /*
      * Optional paravirtual host-directory export (hw/ccr/hostfs/
      * hostfs_dev.h), only when -M ccr,hostfs=<dir> is given. Not real
      * CCR hardware: the guest needs ccr-dev's guest/hostfs resource
@@ -576,6 +592,7 @@ static void ccr_machine_class_init(ObjectClass *oc, const void *data)
      */
     mc->ignore_memory_transaction_failures = false;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
+    machine_add_audiodev_property(mc);
 
     object_class_property_add_str(oc, "hostfs", ccr_get_hostfs, ccr_set_hostfs);
     object_class_property_set_description(oc, "hostfs",
