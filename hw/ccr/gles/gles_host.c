@@ -29,6 +29,11 @@ typedef struct GhClient {
     uint8_t *snap;              /* latest presented frame, RGBA top-down */
     uint32_t snap_w, snap_h, snap_seq;
     uint32_t nsnaps;
+    /* guest window buffers this client CPU-draws (GLH_GUEST_FB): physical base, bytes */
+#define GH_MAX_GUEST_FB 8
+    uint64_t gfb_pa[GH_MAX_GUEST_FB];
+    uint32_t gfb_len[GH_MAX_GUEST_FB];
+    unsigned ngfb;
 } GhClient;
 
 /*
@@ -351,7 +356,23 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
                      c->w, c->h);
         }
         break;
+    case GLH_GUEST_FB: {
+        uint64_t pa = a[0] | ((uint64_t)a[1] << 32);
+        unsigned j;
+
+        for (j = 0; j < c->ngfb && c->gfb_pa[j] != pa; j++) {
+        }
+        if (j == c->ngfb) {
+            j = c->ngfb < GH_MAX_GUEST_FB ? c->ngfb++ : GH_MAX_GUEST_FB - 1;
+            c->gfb_pa[j] = pa;
+            GH_TRACE("client %#x: CPU-drawn guest window buffer %#" PRIx64 " +%u\n",
+                     client, pa, a[2]);
+        }
+        c->gfb_len[j] = a[2];
+        break;
+    }
     case GLH_DISCONNECT:
+        c->ngfb = 0;                    /* its guest window buffers are no longer shown */
         if (c->snap) {
             g_free(c->snap);
             c->snap = NULL;
@@ -744,6 +765,29 @@ static size_t gh_compose(uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h)
     return n;
 }
 
+/* see gles_wire.h; GLH_GUEST_FB / GLH_DISCONNECT keep the per-client lists */
+int gles_host_guest_fb(uint64_t pa)
+{
+    int found = 0;
+    guint k;
+    unsigned j;
+
+    g_once(&gh_once, gh_init_once, NULL);
+    qemu_mutex_lock(&gh_lock);
+    for (k = 0; k < gh_clients->len && !found; k++) {
+        GhClient *c = g_ptr_array_index(gh_clients, k);
+
+        for (j = 0; j < c->ngfb; j++) {
+            if (pa >= c->gfb_pa[j] && pa < c->gfb_pa[j] + c->gfb_len[j]) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    qemu_mutex_unlock(&gh_lock);
+    return found;
+}
+
 /*
  * Compose only when some client's snapshot slot changed: gh_compose() reads
  * nothing but c->snap / snap_w / snap_h, and the only writers of those
@@ -771,6 +815,11 @@ size_t gles_host_take_frame(uint32_t *last_seq, uint8_t *dst, size_t cap,
 }
 
 #else /* !__APPLE__ */
+
+int gles_host_guest_fb(uint64_t pa)
+{
+    return 0;
+}
 
 int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
                    const void *in, size_t in_len,

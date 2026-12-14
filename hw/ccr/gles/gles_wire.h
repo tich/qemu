@@ -92,6 +92,14 @@ enum GlhOp {
                          * affect its GL context/object namespace, only c->snap). Appended
                          * at the end, not inserted earlier, so it never renumbers (and so
                          * breaks ABI with) any already-compiled guest binary's opcodes. */
+    GLH_GUEST_FB,       /* a0=phys lo a1=phys hi a2=bytes: this client CPU-draws its window
+                         * into the guest buffer at that physical range (EGL_KHR_lock_surface;
+                         * the guest shim reports it when the app reads EGL_BITMAP_POINTER_KHR,
+                         * e.g. MM_AnimationServiceUnified's welcome clip).  The DSS shows a
+                         * guest video pipe whose base lies in such a range and hides the
+                         * others (a GL client's own guest window buffer stays empty: it
+                         * renders on the host).  Forgotten on GLH_DISCONNECT.  Appended at
+                         * the end for the same ABI reason as GLH_DISCONNECT. */
 };
 
 /* Header of one client-memory vertex attribute record inside a draw blob.
@@ -120,5 +128,11 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *args, unsigned 
  */
 size_t gles_host_take_frame(uint32_t *last_seq, uint8_t *dst, size_t cap,
                             uint32_t *w, uint32_t *h);
+
+/*
+ * Nonzero if guest physical address `pa` lies in a window buffer that a live client
+ * CPU-draws (GLH_GUEST_FB), i.e. a DSS video pipe scanning it out shows real content.
+ */
+int gles_host_guest_fb(uint64_t pa);
 
 #endif

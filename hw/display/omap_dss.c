@@ -1163,6 +1163,29 @@ static bool omap_dss_gfx_dirty(OmapDssState *s)
     return dirty;
 }
 
+/*
+ * Show the guest's VID2 pipe?  io-winmgr puts every visible KD window on VID2 (winmgr.conf
+ * plane 3).  A GL client's window buffer there stays empty in the emulator (all GL renders
+ * on the host and reaches the screen as the synthetic VID1 layer), so showing it covers the
+ * GL picture with black (App Manager and its sub-apps, LOG (58)).  A window the guest CPU-
+ * draws (EGL_KHR_lock_surface: MM_AnimationServiceUnified's welcome clip) has real pixels
+ * there and must show.  libs/gles reports those buffers (GLH_GUEST_FB), so VID2 shows iff
+ * its base address lies in one.  CCR_DSS_HIDE_VID2=1 / CCR_DSS_SHOW_VID2=1 force either way.
+ * (Until 2026-12-14 ccrvm forced HIDE for every boot, which blanked the welcome clip.)
+ */
+static bool omap_dss_show_vid2(OmapDssState *s)
+{
+    static int force = -1;      /* 0 hide, 1 show, 2 auto */
+
+    if (force < 0) {
+        force = getenv("CCR_DSS_HIDE_VID2") ? 0 : getenv("CCR_DSS_SHOW_VID2") ? 1 : 2;
+    }
+    if (force < 2) {
+        return force;
+    }
+    return gles_host_guest_fb(s->regs[omap_dss_vid[1].ba0 / 4]);
+}
+
 static bool omap_dss_gfx_update_screen(void *opaque)
 {
     OmapDssState *s = opaque;
@@ -1382,7 +1405,7 @@ static bool omap_dss_gfx_update_screen(void *opaque)
             if (!l->enabled) {
                 continue;
             }
-            if (i == OMAP_DSS_L_VID2 && getenv("CCR_DSS_HIDE_VID2")) {  /* debug aid */
+            if (i == OMAP_DSS_L_VID2 && !omap_dss_show_vid2(s)) {
                 l->enabled = false;
                 continue;
             }
