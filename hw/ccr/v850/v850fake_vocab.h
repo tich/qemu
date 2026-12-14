@@ -357,117 +357,235 @@ QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInCalibrationStatus) != 14);
 QEMU_BUILD_BUG_ON(sizeof(struct V850FakeInTunerStatus) != 28);
 
 /* ======================================================================================
- * Hard keys, rotary encoders and steering-wheel keys (V850 -> HMI_AL), 2026-12-09
- * (control-panel work; see v850fake_mod_keys.c / v850fake_input.c / panel/README.md).
+ * Hard keys, rotary encoders and steering-wheel keys (V850 -> HMI_AL), 2026-12-09,
+ * corrected 2026-12-14 after a key-code audit of the V850 and HMI_AL decompiles.
  *
- * Evidence for everything below (V850 firmware = scratchpad v850/full.c decompile of fw.bin,
- * HMI_AL = elf_0x200ab800 decompiled with pyghidra; V850 .rodata is at file offset
- * address - 0x17200, e.g. key table 0x10f65c -> file 0xf845c):
+ * ADDRESSES: every V850 function address below is a RUNTIME address.  84009432.bin is laid
+ * out by its header as runtime 0x007000/0xf00 <- file 0, 0x00e000/0xe8f00 <- file 0xf00 and
+ * 0x101000/0x6eff0 <- file 0xe9e00, so code addresses = old FILE offsets + 0xd100 (the
+ * first version of this comment, 2026-12-09, quoted file offsets: old FUN_00099632 is
+ * FUN_000a6732, FUN_000d88c0 is FUN_000e59c0, FUN_0007d70c is FUN_0008a80c); rodata
+ * addresses (tables 0x10f65c, 0x10fcf4 ...) are runtime addresses too and sit at
+ * file offset address - 0x17200.  The decompile used is the one of the runtime image.
+ *
+ * Evidence levels used in this file and in v850fake_mod_keys.c / the socket `list`:
+ *   FIRM      = the CODE -> GUI key id mapping is decoded (HMI_AL table 0x1ed978 + V850 code).
+ *               Says nothing about which physical button emits that code.
+ *   INFERRED  = the name of the physical faceplate button that emits the code is deduced from
+ *               the GUI action, the manual and the decoded tables, but the car's button
+ *               calibration block (see below) has not been read: not proven.
+ *   GUESS     = placeholder name, or a code that no button of the Volt is known to emit.
  *
  *  Hard-key frame, HMI_AL idx 5 (src 0x51, op 0x8a, handler 0x196bc8, "Key =%d Status = %d"):
  *      51 52 8a 04 [report=1] [dev] [code] [state]
- *    Built by V850 FUN_00099632(dev, {code, state}) at 0x99632 (header store at 0x996xx:
- *    0x51,0x52,0x8a, len 4, data = 1, dev, code, state), called for faceplate keys (dev 1)
- *    from FUN_0009980e (hold timeout) / the matrix scanner FUN_00099ab8 -> FUN_00099a3a
- *    (key state array at gp-0x4708) and for steering-wheel keys (dev 3) from FUN_000d87ba
- *    (SWC state at gp-0x279c).  Other senders: FUN_000992cc/FUN_000993ec (state fixed 1,
- *    code = ROM index table 0x10f65c) and FUN_000a61a6 (dev 2, codes 0x29/0x2b state 4 for
- *    events 0x11da/0x11e0; FUN_000b9be6 sends 0x5b down+up on power event 0x2510).
- *    HMI_AL FUN_00196bc8: data[1] (dev) must be 1, 2 or 3 (dev 2 additionally drops raw state
- *    3); code (data[2]) is translated by FUN_00196884 (table at 0x1ed978, 0x66 entries for
- *    codes 4..0x69, 0 = ignored, see V850FakeHmiKeyToGuiId[] in v850fake_mod_keys.c) to the GUI
- *    key id, state (data[3]) by FUN_001968b8 (table 0x1edb10): raw 1 -> GUI 1, raw 2 -> 0,
- *    raw 3 -> -1 (dropped), raw 4 -> 1.  The pair goes to MessageBoxGui::sendGuiKeyEvent
- *    via FUN_001a4504.  So: GUI status 0 = key down, 1 = key up; the GUI times long presses
- *    itself (the V850's state 3 "held" frame never reaches the GUI).
- *    V850 state machine (FUN_00099a3a, FUN_0009988c, FUN_0009980e): press -> state 2 (DOWN);
- *    if the key has a hold threshold (ROM table 0x10fcf4, V850FakeKeyHoldMs below) and stays
- *    down that long (ms, 1 tick = 1 ms: stuck-key cut-off at 12000) -> state 3 (HOLD);
- *    release -> state 1 (UP) or, if state 3 was reached, state 4 (UP_AFTER_HOLD).
+ *    Built by V850 FUN_000a6732(dev, key slot {code,state,...}).  Senders: the faceplate
+ *    report parser FUN_000a6c50 (dev 1; FUN_000a6bb8 turns report bits into codes, state
+ *    machine FUN_000a6b3a / FUN_000a698c / FUN_000a6a2a / FUN_000a690e), FUN_00117a98 /
+ *    FUN_001176aa (dev 2, steering wheel), FUN_000e57a0 / FUN_000e58ba (dev 3, rear panel),
+ *    FUN_000a63cc / FUN_000a64ec (dev 1, state fixed 1, code from ROM table 0x10f65c),
+ *    FUN_000b32a6 (dev 2, codes 0x29 / 0x2b, state 4, for internal events 0x11da / 0x11e0) and
+ *    FUN_000c6ce6 (replays 0x5b down+up on event 0x2510 when the combo was pressed before
+ *    the HMI was up).
+ *    dev byte: 1 = faceplate, 2 = STEERING WHEEL, 3 = REAR PANEL (the 2026-12-09 version of
+ *    this file had 2 and 3 the other way round).  HMI_AL FUN_00196bc8 accepts 1..3 only and
+ *    does not pass dev on, so the GUI cannot tell the devices apart.  Code (data[2]) is
+ *    translated by FUN_00196884 (table 0x1ed978, 0x66 entries for codes 4..0x69, 0 = ignored,
+ *    see hmi_key_to_gui[] in v850fake_mod_keys.c) to the GUI key id, state (data[3]) by
+ *    FUN_001968b8 (table 0x1edb10): raw 1 -> GUI 1 (up), raw 2 -> 0 (down), raw 3 -> -1
+ *    (DROPPED), raw 4 -> 1 (up).  The pair goes to MessageBoxGui::sendGuiKeyEvent via
+ *    FUN_001a4504.  So the GUI never sees the V850's state-3 "held" frames (nor their
+ *    repeats): it times long presses itself (GUI key table 0x125d884, 60-byte rows: t1/t2/t3
+ *    in ms and the short/long/hold2/repeat events).  Only a trace of the frames (HMI_AL's
+ *    "HardKeyPressed ... Status = -1" lines on ser1, or the fake's own `keys:` log) shows
+ *    state 3.
+ *
+ *  V850 key state machine (single key; combos in FUN_000a6a2a):
+ *      press -> state 2 (frame sent at once).
+ *      The key timer (FUN_000a68ee) counts TICKS on the active key while it is in state 2/3.
+ *      Hold table 0x10fcf4 (19 x {code, w1, w2, w3, w4}, ticks, see v850fake_mod_keys.c): the
+ *      scan in FUN_000a698c checks w1 first, then w2, ...; the first word that is <= the
+ *      key's tick count fires state 3 (one frame per level) and a zero word ends the scan.
+ *      The words are listed
+ *      LAST LEVEL FIRST, so {400, 200} (keys 0x0e / 0x0f only) means: state 3 at 200 ticks
+ *      after the press AND again at 400 ticks (counted from the press, both).  Every other
+ *      key has one level.  The first audit text read this as "400, then +200": wrong,
+ *      re-checked against the disassembly (cmp counter, w; blt next) on 2026-12-14.
+ *      release -> state 1, or state 4 if state 3 was reached (FUN_000a6b3a).
+ *      A key still down after 12000 ticks is cut off (FUN_000a690e): state 3 -> frame state 4,
+ *      state 2 -> cleared without any frame.
+ *      Wake keys (dev 1, state 2, HMI not up): 0x0b, 0x60, 0x45, 0x4d, 0x24, 0x5b raise the
+ *      internal event 0x926.  EJECT (0x24) is not forwarded until the HMI is up, 0x0e/0x0f are
+ *      withheld while the 6-key service-sequence detector (FUN_000a6dd6) is armed: the fake
+ *      sends them unconditionally.
+ *    TICK LENGTH (V850FAKE_KEY_TICK_MS): the key timers run in FUN_000a6642, called on every
+ *      10th pass of FUN_0008aaaa(0), which a task (FUN_000848c0) runs once per event posted
+ *      by FUN_00082cfe (not seen being called: an interrupt).  That function counts 500 and
+ *      10000 of its calls (a 0.5 s and a 10 s counter if it is a 1 ms tick) and the timer
+ *      setup FUN_00082d76 loads a compare value of 16000 (1 ms at 16 MHz; not proven to be
+ *      the timer behind FUN_00082cfe).  The RTOS tick itself is not read from a config: 10 ms
+ *      per key tick is INFERRED, but it makes the hold thresholds of the keys the GUI also
+ *      long-presses agree (150 ticks = 1.5 s = GUI t1 1500 ms for AS, TONE, BACK, PHONE, and
+ *      the 0x0a CONFIG 700 ticks = 7 s against the GUI's 6000 ms).  Until 2026-12-14 the
+ *      fake used 1 tick = 1 ms (ten times too early).
+ *
+ *  Steering wheel (dev 2): FUN_00117b48 takes two 4-bit switch values from the internal event
+ *    0x1c01; FUN_0011792c compares them with the SYSTEM calibration block bytes
+ *    STEERING_WHEEL_CONTROL_MAP_* (0xfc053..0xfc059) and picks the code:
+ *      PTT_ANSWER_CALL 0x29, VOLUME_PLUS 0x39, VOLUME_MINUS 0x3a, SOURCE 0x44, NEXT 0x22,
+ *      PREVIOUS 0x23, MUTE_END_REJECT_CALL 0x2b.
+ *    Hold table 0x11226c (12-byte rows {code, w1..w4 as u16}, ticks, checked in the same way,
+ *    counter in FUN_0011787c): 0x29 150, 0x2b 150, 0x39 25, 0x3a 25, 0x22 75, 0x23 75,
+ *    0x44 none.  Repeat (FUN_0011780e with FUN_00117766 / FUN_001177c0): while in state 3 a
+ *    further state-3 frame is sent whenever (ticks - base) % period == 0: 0x22 / 0x23 base 75,
+ *    period 25; 0x39 / 0x3a base 25, period = audio cal STEERING_WHEEL_CONTROL_VOLUME_SLEW_RATE
+ *    (0xf9060) / 10, a value that is not in any file we have (the fake uses
+ *    V850FAKE_SWC_VOL_REPEAT_TICKS, GUESS); 0x29 / 0x2b do not repeat.  A wheel key down for
+ *    more than 6000 ticks is released by FUN_001176aa (frame state 4 if it was in state 3,
+ *    else 1).  The real wheel sends 0x29 / 0x2b with state 4 for events 0x11da / 0x11e0 (the
+ *    phone-call answer / end paths), not modelled.
+ *
+ *  Rear panel (dev 3), FUN_000e59c0 index 0..6 -> 0x39, 0x3a (both only when COUNTRY cal
+ *    CHAUFFEUR_MODE_ENABLE, 0xfe01b, is 1), 0x4d, 0x44, 0x4e, 0x0e, 0x0f.  It has power, select
+ *    and seek but no push-to-talk and no mute: a rear-seat panel, not part of the Volt's
+ *    steering wheel.  Hold table 0x11704c: 0x39 200, 0x3a 200, 0x0e 200, 0x0f 200, 0x4e 200.
+ *    Not modelled (dev 3 is not generated by the fake).
  *
  *  Rotary frame, HMI_AL idx 11 (src 0x51, op 0x8b, handler 0x196d78, "Rotate Key =%d Offset=%d"):
  *      51 52 8b 02 [encoder] [offset]
- *    Built by V850 FUN_000995c4 (clockwise, delta < 0x80, table 0x10f9cc) / FUN_00099556
- *    (counter-clockwise, delta >= 0x80, table 0x10f9fc) called from FUN_00099ab8 for matrix
- *    groups >= 7.  Both tables list the same four encoder ids {1,2,6,3}; the offset byte is
- *    the signed detent count.  HMI_AL FUN_00196d78 maps the encoder id with FUN_00196824
- *    (table 0x1ed968, ids 0..6 -> GUI rotary id {0,3,5,4,0,0,4}) and calls
- *    MessageBoxGui::sendGuiRotaryEvent(id, offset(signed char), 1) (FUN_001a57e8).
+ *    Built by V850 FUN_000a66c4 (clockwise, delta < 0x80, table 0x10f9cc) / FUN_000a6656
+ *    (counter-clockwise, delta >= 0x80, table 0x10f9fc), called from FUN_000a6bb8 for the six
+ *    encoder delta bytes of the faceplate report.  Both tables list the same four encoder ids
+ *    {1,2,6,3}; the offset byte is the signed detent count.  HMI_AL FUN_00196d78 maps the
+ *    encoder id with FUN_00196824 (table 0x1ed968, ids 0..6 -> GUI rotary id {0,3,5,4,0,0,4})
+ *    and calls MessageBoxGui::sendGuiRotaryEvent(id, offset(signed char), 1) (FUN_001a57e8).
  *
  *  Touch frame (NOT a V850 frame, for reference): 51 52 8f 0a ... is emitted by SS_TSI from
  *    the P17 touch controller (HMI_AL idx 12, FUN_00196ee0 -> sendGuiTSIEvent).  The two
  *    coordinate bytes are scaled to 800x480 by HMI_AL.
  *
- *  Steering-wheel key index -> code, V850 FUN_000d88c0 (index 0..6 = decoded SWC resistor
- *    ladder/LIN button): 0->0x39, 1->0x3a (only when DAT_000fe01b==1 and mode==6, i.e. in
- *    a media source), 2->0x4d, 3->0x44, 4->0x4e, 5->0x0e, 6->0x0f.
- *
- *  What is NOT known: which faceplate button produces which code.  The matrix-bit -> code
- *    map (48 bytes) is read from the V850's EEPROM item 0x3f (FUN_0007d70c, 48 bytes at
- *    EEPROM offset 0xbe8 per the item table at 0x10a96a) and has no ROM default, and no
- *    string in HMI_AL/HMI (the GUI) names a key.  The names given to codes below are
- *    therefore marked V850FAKE_KEYCONF_GUESS in v850fake_mod_keys.c and must be confirmed on
- *    the running GUI (panel "raw code" probe).  Only the frame layout, state semantics, SWC
- *    codes and hold thresholds are firm.
+ *  Which faceplate button produces which code is NOT known.  The report-bit -> code map is the
+ *    BUTTON calibration block (flash 0xff000, mirrored on a real unit in
+ *    /fs/rwdata/CALS/.cal_button.bin): 48 codes at 0xff010 (INFOTAINMENT_SWITCH_SETTINGS) and 6
+ *    encoder ids at 0xff040 (INFOTAINMENT_ENCODER_SETTINGS), copied at init by FUN_0008a786.
+ *    The block is not part of 84009432.bin.  (The V850's EEPROM items 0x3f / 0x40 replace it
+ *    only on the internal event 0x11c4; the first version of this comment called them "the
+ *    map, no ROM default": wrong.)  Which pad is which report bit is fixed inside the centre
+ *    stack module, so the cal gives the exact set of codes the faceplate can produce.  Every
+ *    faceplate name below is therefore at most INFERRED (V850FAKE_KEYCONF_INFERRED); the
+ *    code -> GUI function column is decoded.  The code numbers are a GM switch enumeration: the
+ *    diagnostic DID table 0x10c078 (DIDs 0xc100..0xc10a) has one bit per code.
  * ====================================================================================== */
+
+/* Duration of one V850 key-timer tick in ms.  INFERRED (see TICK LENGTH above), not read from
+ * the RTOS config. */
+#define V850FAKE_KEY_TICK_MS 10
+
+/* A key held down for more than this many ticks is cut off by the V850 (faceplate: FUN_000a690e,
+ * steering wheel: 6000, FUN_00117702). */
+#define V850FAKE_KEY_STUCK_TICKS_FACEPLATE 12000
+#define V850FAKE_KEY_STUCK_TICKS_STEERING 6000
+
+/* Repeat period of the volume keys 0x39/0x3a on the wheel: audio cal
+ * STEERING_WHEEL_CONTROL_VOLUME_SLEW_RATE / 10, value unknown (GUESS). */
+#define V850FAKE_SWC_VOL_REPEAT_TICKS 10
 
 /* Byte 1 of the 0x8a frame (HMI_AL accepts 1..3 only). */
 enum V850FakeKeyDev {
-    V850FAKE_KEYDEV_FACEPLATE = 1,   /* FUN_00099632(1,...) from the matrix scanner */
-    V850FAKE_KEYDEV_OTHER = 2,       /* FUN_000a61a6: events 0x11da/0x11e0 (codes 0x29/0x2b, state 4) */
-    V850FAKE_KEYDEV_STEERING = 3,    /* FUN_00099632(3,...) from the SWC module (FUN_000d87ba) */
+    V850FAKE_KEYDEV_FACEPLATE = 1,   /* FUN_000a6732(1,...) from the faceplate report parser FUN_000a6c50 */
+    V850FAKE_KEYDEV_STEERING = 2,    /* FUN_000a6732(2,...) from FUN_00117a98; codes chosen by FUN_0011792c
+                                      * from SYSTEM cal STEERING_WHEEL_CONTROL_MAP_* (0xfc053..0xfc059) */
+    V850FAKE_KEYDEV_REAR = 3,        /* FUN_000a6732(3,...) from FUN_000e57a0/FUN_000e58ba; index table in
+                                      * FUN_000e59c0; volume keys need COUNTRY cal CHAUFFEUR_MODE_ENABLE */
 };
 
-/* Byte 3 of the 0x8a frame (V850 FUN_00099a3a / FUN_0009988c). */
+/* Byte 3 of the 0x8a frame (V850 FUN_000a6b3a / FUN_000a698c). */
 enum V850FakeKeyState {
-    V850FAKE_KEYSTATE_UP = 1,            /* released before the hold threshold -> GUI status 1 */
+    V850FAKE_KEYSTATE_UP = 1,            /* released before the first hold threshold -> GUI status 1 */
     V850FAKE_KEYSTATE_DOWN = 2,          /* pressed -> GUI status 0 */
-    V850FAKE_KEYSTATE_HOLD = 3,          /* hold threshold reached; HMI_AL drops it */
-    V850FAKE_KEYSTATE_UP_AFTER_HOLD = 4, /* released after HOLD -> GUI status 1 */
+    V850FAKE_KEYSTATE_HOLD = 3,          /* a hold threshold (or a repeat) reached; HMI_AL DROPS it */
+    V850FAKE_KEYSTATE_UP_AFTER_HOLD = 4, /* released after HOLD -> GUI status 1 (HMI_AL treats it like 1) */
 };
 
 /* HMI key codes (byte 2 of the 0x8a frame).  Valid range 4..0x69; HMI_AL ignores codes whose
- * GUI id is 0.  SWC_* are firm (FUN_000d88c0); the rest are best-guess placeholders. */
+ * GUI id is 0.  The GUI id of each code is decoded (FIRM); the comments give it ("GUI n").
+ * Names of faceplate codes are INFERRED, names ending in _GUESS are placeholders. */
 enum V850FakeKeyCode {
-    /* steering wheel, firm */
-    V850FAKE_KEY_SWC_VOL_UP_GUESS = 0x0e,  /* swc idx 5; GUI 13 = SEEK+ (same code as the faceplate SEEK+) */
-    V850FAKE_KEY_SWC_VOL_DOWN_GUESS = 0x0f,/* swc idx 6; GUI 12 */
-    V850FAKE_KEY_SWC_SEEK_A = 0x39,        /* swc idx 0, media source only; GUI 46 */
-    V850FAKE_KEY_SWC_SEEK_B = 0x3a,        /* swc idx 1, media source only; GUI 45 */
-    V850FAKE_KEY_SWC_3 = 0x44,             /* swc idx 3; GUI 49 */
-    V850FAKE_KEY_SWC_2 = 0x4d,             /* swc idx 2 (always sent, wake key); GUI 2 */
-    V850FAKE_KEY_SWC_4 = 0x4e,             /* swc idx 4; GUI 1 */
+    /* steering wheel (dev 2), V850 FUN_0011792c; the SWC names are the cal's own names
+     * (STEERING_WHEEL_CONTROL_MAP_<name>), so the code <-> key assignment is decoded. */
+    V850FAKE_KEY_SWC_NEXT = 0x22,          /* NEXT; GUI 44 (SRC thumbwheel up: next favourite / track) */
+    V850FAKE_KEY_SWC_PREV = 0x23,          /* PREVIOUS; GUI 43 (thumbwheel down) */
+    V850FAKE_KEY_SWC_PTT = 0x29,           /* VOICE_PTT_ANSWER_CALL; GUI 48 (acts at release) */
+    V850FAKE_KEY_SWC_MUTE_END = 0x2b,      /* MUTE_END_REJECT_CALL; GUI 47 */
+    V850FAKE_KEY_SWC_VOL_UP = 0x39,        /* VOLUME_PLUS; GUI 46 */
+    V850FAKE_KEY_SWC_VOL_DOWN = 0x3a,      /* VOLUME_MINUS; GUI 45 */
+    V850FAKE_KEY_SWC_SRC = 0x44,           /* SOURCE (SRC press); GUI 49 */
+    /* rear panel (dev 3), V850 FUN_000e59c0 idx 0..6: 0x39, 0x3a, 0x4d, 0x44, 0x4e, 0x0e, 0x0f
+     * (not on the Volt; not generated by the fake) */
 
-    /* faceplate: decoded from the GUI key table (Gui::onGuiKeyEvent 0x13df10, table 0x125d884;
-     * scratchpad prox/gui_keymap_notes.md), 2026-12-09.  Code = index+4 of hmi_key_to_gui. */
-    V850FAKE_KEY_CONFIG = 0x0a,            /* GUI 20 */
-    V850FAKE_KEY_INFO = 0x0b,              /* GUI 23 */
-    V850FAKE_KEY_SEEK_UP = 0x0e,           /* GUI 13 (same code as swc vol-up above: SEEK+) */
-    V850FAKE_KEY_SEEK_DOWN = 0x0f,         /* GUI 12 */
-    V850FAKE_KEY_BACK = 0x15,              /* GUI 11 */
-    V850FAKE_KEY_PHONE = 0x1d,             /* GUI 21 */
-    V850FAKE_KEY_EJECT = 0x24,             /* GUI 26, CDEject */
-    V850FAKE_KEY_MUTE = 0x27,              /* GUI 62 */
-    V850FAKE_KEY_AS = 0x3d,                /* GUI 25 */
-    V850FAKE_KEY_POWER = 0x4d,             /* GUI 2, TogglePower (VOL/PWR push) */
-    V850FAKE_KEY_TUNE_PUSH = 0x4e,         /* GUI 1, "select" */
+    /* faceplate (dev 1): code = index+4 of hmi_key_to_gui.  Codes whose key does not exist on
+     * the Volt faceplate or has no meaning known are listed for documentation. */
+    V850FAKE_KEY_PRESET_1_GUESS = 0x04,    /* GUI 29 .. 34: PRESET family (event names); not in the manual's Volt faceplate */
+    V850FAKE_KEY_PRESET_2_GUESS = 0x05,    /*   list; hold (150 ticks) -> AL AsFMPageEntrySaved */
+    V850FAKE_KEY_PRESET_3_GUESS = 0x06,
+    V850FAKE_KEY_PRESET_4_GUESS = 0x07,
+    V850FAKE_KEY_PRESET_5_GUESS = 0x08,
+    V850FAKE_KEY_PRESET_6_GUESS = 0x09,
+    V850FAKE_KEY_CONFIG = 0x0a,            /* GUI 20 -> Configuration Settings */
+    V850FAKE_KEY_INFO = 0x0b,              /* GUI 23 -> Source Information (wake key) */
+    V850FAKE_KEY_NOP = 0x0c,               /* GUI id 0 (HMI_AL ignores it), no hold entry: the inert code */
+    V850FAKE_KEY_SEEK_UP = 0x0e,           /* GUI 13; raises the same model event (0x11a4) as SWC NEXT and TUNE-encoder +;
+                                            * hold table: state 3 at 200 and again at 400 ticks */
+    V850FAKE_KEY_SEEK_DOWN = 0x0f,         /* GUI 12 (0x11a6, as SWC PREV) */
+    V850FAKE_KEY_BAND_FM_GUESS = 0x10,     /* GUI 9, event family "FM" (name from event-id order) */
+    V850FAKE_KEY_GUI8 = 0x11,              /* GUI 8: AL ChangeMainAudioSourceTo */
+    V850FAKE_KEY_GUI7 = 0x12,              /* GUI 7: AL ChangeMainAudioSource(1) */
+    V850FAKE_KEY_BAND_XM_GUESS = 0x13,     /* GUI 10, event family "XM" (name from event-id order) */
+    V850FAKE_KEY_GUI6 = 0x14,              /* GUI 6: AL ChangeMainAudioSource(0), Home -> FM screen */
+    V850FAKE_KEY_BACK = 0x15,              /* GUI 11 -> one level back (a hold gives GUI's long event) */
+    /* 0x17 (GUI 19), 0x1e (GUI 17), 0x1f (GUI 18): the keys of the navigation faceplate (RPT, NAV,
+     * DEST by event-id order).  Deliberately not named and not offered on the control panel;
+     * a raw `key 0x1e tap` still sends them. */
+    V850FAKE_KEY_GUI15 = 0x18,             /* GUI 15 */
+    V850FAKE_KEY_GUI16 = 0x19,             /* GUI 16 */
+    V850FAKE_KEY_GUI14 = 0x1a,             /* GUI 14: AL ChangeMainAudioSource(10) */
+    V850FAKE_KEY_PHONE = 0x1d,             /* GUI 21 -> AL Phone; hold: toggles mute */
+    V850FAKE_KEY_EJECT = 0x24,             /* GUI 26, CDEject; withheld by the real V850 until the HMI is up; no AL request without media */
+    V850FAKE_KEY_MUTE = 0x27,              /* GUI 62 -> AL ToggleAudioMute */
+    V850FAKE_KEY_AS = 0x3d,                /* GUI 25 -> band label "AS 1 of 2"; hold 1.5 s: autostore */
+    V850FAKE_KEY_TP = 0x45,                /* GUI 50 -> Configuration > Time and Date.  On the Volt "TP" = Time Program
+                                            * ("Press to set the time", infotainment manual p.7) */
+    V850FAKE_KEY_TP_RDS_GUESS = 0x60,      /* GUI 24 -> AL FmToggleTP: the RDS traffic-programme key of other vehicles */
+    V850FAKE_KEY_POWER = 0x4d,             /* GUI 2, TogglePower (VOL/PWR push); wake key */
+    V850FAKE_KEY_TUNE_PUSH = 0x4e,         /* GUI 1, "select" (TUNE/MENU push) */
     V850FAKE_KEY_PLAY_PAUSE = 0x4f,        /* GUI 28 */
-    V850FAKE_KEY_TONE = 0x5c,              /* GUI 22 */
-    V850FAKE_KEY_FAV = 0x5d,               /* GUI 27 */
-    V850FAKE_KEY_TP = 0x45,                /* GUI 50: opens Configuration > Time and Date (user: the TP button does this); the real TP function GUI 24 = code 0x60 FmToggleTP */
-    V850FAKE_KEY_ECO = 0x67,               /* GUI 54 */
-    V850FAKE_KEY_HOME = 0x68,              /* GUI 61 */
-    V850FAKE_KEY_SOURCE = 0x69,            /* GUI 60 */
+    V850FAKE_KEY_TONE = 0x5c,              /* GUI 22 -> Tone Settings */
+    V850FAKE_KEY_FAV = 0x5d,               /* GUI 27 -> AL TogglePresetPage */
+    V850FAKE_KEY_LEAF = 0x67,              /* GUI 54: the Leaf button (Power Flow / Charging / Energy Information) ->
+                                            * leaves the HMI layer for the energy app (AL MiscForeignAppOnReq) */
+    V850FAKE_KEY_HOME = 0x68,              /* GUI 61 -> Home Page; a hold does nothing (GUI t1 1500 ms, no long event) */
+    V850FAKE_KEY_SOURCE = 0x69,            /* GUI 60 -> AL SWCChangeAudioSrc (cycles the source) */
+    /* joystick family (GUI 35..42; names from the event-id order, GUESS): not on the Volt */
+    V850FAKE_KEY_JOY_UP_RIGHT_GUESS = 0x51,   /* GUI 35 */
+    V850FAKE_KEY_JOY_DOWN_RIGHT_GUESS = 0x52, /* GUI 39 */
+    V850FAKE_KEY_JOY_LEFT_GUESS = 0x53,       /* GUI 37 */
+    V850FAKE_KEY_JOY_RIGHT_GUESS = 0x54,      /* GUI 41 */
+    V850FAKE_KEY_JOY_UP_LEFT_GUESS = 0x61,    /* GUI 42 */
+    V850FAKE_KEY_JOY_DOWN_GUESS = 0x62,       /* GUI 38 */
+    V850FAKE_KEY_JOY_DOWN_LEFT_GUESS = 0x63,  /* GUI 40 */
+    V850FAKE_KEY_JOY_UP_GUESS = 0x64,         /* GUI 36 */
+    /* DIAG is NOT a button: the V850 makes it from POWER (0x4d) + TONE (0x5c) pressed together
+     * (combo table 0x10fccc, FUN_000a6a2a; the second row {0x4d, 0x15} -> 200 is POWER + BACK,
+     * internal event 0x926 only, never sent to the HMI).  GUI 51 -> AL EngineeringEnterDiagnosticsMenu,
+     * "Diagnostics Mode Main Menu".  The fake does not implement the combos: it injects the result. */
+    V850FAKE_KEY_DIAG = 0x5b,
     /* climate keys have NO GUI key id (HVAC state reaches HMI_AL as status events, not 0x8a
-     * frames); code 0x42 is dropped by HMI_AL (GUI id 0), so the panel buttons are inert. */
-    V850FAKE_KEY_NOP = 0x42,
-    V850FAKE_KEY_TEMP_L_UP = 0x42, V850FAKE_KEY_TEMP_L_DOWN = 0x42,
-    V850FAKE_KEY_TEMP_R_UP = 0x42, V850FAKE_KEY_TEMP_R_DOWN = 0x42,
-    V850FAKE_KEY_FAN_UP = 0x42, V850FAKE_KEY_FAN_DOWN = 0x42,
-    V850FAKE_KEY_AUTO = 0x42, V850FAKE_KEY_CLIMATE = 0x42,
-    V850FAKE_KEY_DEFROST_FRONT = 0x42, V850FAKE_KEY_DEFROST_REAR = 0x42,
-    V850FAKE_KEY_SEAT_L = 0x42, V850FAKE_KEY_SEAT_R = 0x42,
-    V850FAKE_KEY_DIAG = 0x5b,              /* VERIFIED on the VM (2026-12-09): opens 'Diagnostics Mode Main Menu' (GUI id 51); V850 FUN_000b9be6 also sends 0x5b down+up on power event 0x2510 */
+     * frames); the panel buttons send the inert code 0x0c, which HMI_AL drops. */
+    V850FAKE_KEY_TEMP_L_UP = V850FAKE_KEY_NOP, V850FAKE_KEY_TEMP_L_DOWN = V850FAKE_KEY_NOP,
+    V850FAKE_KEY_TEMP_R_UP = V850FAKE_KEY_NOP, V850FAKE_KEY_TEMP_R_DOWN = V850FAKE_KEY_NOP,
+    V850FAKE_KEY_FAN_UP = V850FAKE_KEY_NOP, V850FAKE_KEY_FAN_DOWN = V850FAKE_KEY_NOP,
+    V850FAKE_KEY_AUTO = V850FAKE_KEY_NOP, V850FAKE_KEY_CLIMATE = V850FAKE_KEY_NOP,
+    V850FAKE_KEY_DEFROST_FRONT = V850FAKE_KEY_NOP, V850FAKE_KEY_DEFROST_REAR = V850FAKE_KEY_NOP,
+    V850FAKE_KEY_SEAT_L = V850FAKE_KEY_NOP, V850FAKE_KEY_SEAT_R = V850FAKE_KEY_NOP,
 };
 
 /* Encoder ids of the 0x8b frame (tables 0x10f9cc/0x10f9fc) and the GUI rotary id HMI_AL gives them. */

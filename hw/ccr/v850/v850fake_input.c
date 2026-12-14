@@ -8,14 +8,24 @@
  *
  * Protocol: one command per line, one reply line per command ("ok ..." or "err ..."),
  * except `help` and `list`, which end with a line "end".
- *   key NAME|CODE down|up|tap [ms]   hard key (names: `list`; CODE = raw HMI key code 4..0x69)
+ *   key NAME|CODE down|up|tap [ms]   hard key (names: `list`; CODE = raw HMI key code 4..0x69).
+ *     Hold levels, the release and `tap`'s ms (default 60) are timed from this command on QEMU's
+ *     virtual clock (v850fake_mod_keys.c "Timing").  The guest's own clock (what HMI_AL stamps and
+ *     the GUI's hold timers use) runs slower than that while the guest is idle, so the HMI can see
+ *     a shorter press than asked for; judge holds by HMI_AL's trace stamps, not by the ms given.
+ *   `list` prints conf=firm|inferred|guess (FIRM: the code -> GUI id is decoded; INFERRED: the
+ *     faceplate button that sends it is deduced, not proven; GUESS: a placeholder name).
  *   knob NAME|ID +N|-N               rotary encoder detents (VOL, TUNE, or raw encoder id)
+ *   frame SRC DST OP [hex data...]   raw frame to QNX (debug).  POWER+BACK, as in the MMP_DIAG trace
+ *                                    (LOG (85)): `frame 0x51 0xaa 0x18` (src 0x51 dst 0xaa op 0x18, no
+ *                                    data).  Only that frame; two-key combos are not detected here.
  *   help | list | ping
  * Frame layouts and evidence: end of v850fake_vocab.h; implementation: v850fake_mod_keys.c.
  */
 #include "qemu/osdep.h"
 #include "v850fake.h"
 #include "v850fake_keys.h"
+#include "v850fake_vocab.h"
 #include "chardev/char-fe.h"
 #include "qemu/log.h"
 
@@ -50,8 +60,9 @@ static const char *conf_name(unsigned c)
 
 static void cmd_help(void)
 {
-    reply("# v850fake input: key NAME|CODE down|up|tap [ms]; knob VOL|TUNE|ID +N|-N; list; ping");
+    reply("# v850fake input: key NAME|CODE down|up|tap [ms]; knob VOL|TUNE|ID +N|-N; frame SRC DST OP [data...]; list; ping");
     reply("# frames: 51 52 8a 04 [1][dev][code][state] (keys), 51 52 8b 02 [enc][offset] (knobs)");
+    reply("# POWER+BACK combo frame (MMP_DIAG): frame 0x51 0xaa 0x18");
     reply("end");
 }
 
@@ -62,9 +73,13 @@ static void cmd_list(void)
     for (i = 0; i < v850fake_key_def_count; i++) {
         const V850KeyDef *k = &v850fake_key_defs[i];
 
-        reply("key %s code=0x%02x dev=%u gui=%u hold_ms=%u conf=%s # %s", k->name, k->code, k->dev,
-              v850fake_key_gui_id(k->code), v850fake_key_hold_ms(k->code), conf_name(k->conf),
-              k->desc);
+        const V850KeyHold *h = v850fake_key_hold(k->dev, k->code);
+
+        reply("key %s code=0x%02x dev=%u gui=%u hold_ms=%u hold2_ms=%u repeat_ms=%u conf=%s # %s",
+              k->name, k->code, k->dev, v850fake_key_gui_id(k->code),
+              v850fake_key_hold_ms(k->dev, k->code),
+              h ? h->level[1] * V850FAKE_KEY_TICK_MS : 0,
+              h ? h->repeat_ticks * V850FAKE_KEY_TICK_MS : 0, conf_name(k->conf), k->desc);
     }
     for (i = 0; i < v850fake_knob_def_count; i++) {
         const V850KnobDef *k = &v850fake_knob_defs[i];

@@ -53,16 +53,22 @@ static const FbDef fb_defs[] = {
     {"DRV+", "TEMP_L_UP", 0, 56, 0}, {"DRV-", "TEMP_L_DOWN", 0, 56, 0}, {"AUTO", "AUTO", 0, 56, 0},
     {"CLIMATE", "CLIMATE", 0, 56, 0}, {"DEFROST", "DEFROST_FRONT", 0, 56, 0},
     {"REAR", "DEFROST_REAR", 0, 56, 0}, {"FAN-", "FAN_DOWN", 0, 56, 0}, {"FAN+", "FAN_UP", 0, 56, 0},
-    {"SEAT L", "SEAT_L", 0, 56, 0}, {"SEAT R", "SEAT_R", 0, 56, 0}, {"ECO", "ECO", 0, 56, 0},
+    {"SEAT L", "SEAT_L", 0, 56, 0}, {"SEAT R", "SEAT_R", 0, 56, 0}, {"LEAF", "LEAF", 0, 56, 0},
     {"PASS+", "TEMP_R_UP", 0, 56, 0}, {"PASS-", "TEMP_R_DOWN", 0, 56, 0},
-    {"PHONE", "PHONE", 1, 72, 0}, {"HOME", "HOME", 1, 72, 0}, {"BACK", "BACK", 1, 72, 0},
-    {"SOURCE", "SOURCE", 1, 72, 0}, {"CONFIG", "CONFIG", 1, 72, 0}, {"TONE", "TONE", 1, 72, 0},
-    {"FAV", "FAV", 1, 72, 0}, {"INFO", "INFO", 1, 72, 0}, {"TP", "TP", 1, 72, 0},
-    {"AS 1-2", "AS", 1, 72, 0},
+    {"PHONE", "PHONE", 1, 64, 0}, {"HOME", "HOME", 1, 64, 0}, {"BACK", "BACK", 1, 64, 0},
+    {"SOURCE", "SOURCE", 1, 64, 0}, {"CONFIG", "CONFIG", 1, 64, 0}, {"TONE", "TONE", 1, 64, 0},
+    {"FAV", "FAV", 1, 64, 0}, {"INFO", "INFO", 1, 64, 0}, {"TP(clk)", "TP", 1, 64, 0},
+    {"AS 1-2", "AS", 1, 64, 0}, {"EJECT", "EJECT", 1, 64, 0},
     {"SEEK-", "SEEK_DOWN", 2, 72, 0}, {"PLAY", "PLAY_PAUSE", 2, 72, 0}, {"SEEK+", "SEEK_UP", 2, 72, 0},
     {"MUTE", "MUTE", 2, 72, 0},
     {"T^", "TUNE", 2, 38, -1}, {"TUNE", "TUNE_PUSH", 2, 92, 0}, {"Tv", "TUNE", 2, 38, 1},
     {"V^", "VOL", 2, 38, 1}, {"VOL", "POWER", 2, 92, 0}, {"Vv", "VOL", 2, 38, -1},
+    /* DIAG stands for POWER+TONE pressed together (the window cannot press two buttons) */
+    {"DIAG", "DIAG", 2, 56, 0},
+    /* steering wheel (V850 dev 2) */
+    {"PTT", "SWC_PTT", 3, 72, 0}, {"MUTE/END", "SWC_MUTE_END", 3, 72, 0}, {"SRC", "SWC_SRC", 3, 72, 0},
+    {"WHL UP", "SWC_NEXT", 3, 72, 0}, {"WHL DN", "SWC_PREV", 3, 72, 0},
+    {"VOL+", "SWC_VOL_UP", 3, 72, 0}, {"VOL-", "SWC_VOL_DOWN", 3, 72, 0},
 };
 
 static void fill(int x, int y, int w, int h, uint32_t c)
@@ -95,10 +101,10 @@ static void text(int cx, int cy, const char *s, uint32_t c)
 
 static void build_fallback(void)
 {
-    int rowx[3] = {10, 10, 10}, i;
+    int rowx[4] = {10, 10, 10, 10}, i;
 
     strip_w = 800;
-    strip_h = 170;
+    strip_h = 6 + 4 * 54;
     strip_px = g_new0(uint32_t, strip_w * strip_h);
     fill(0, 0, strip_w, strip_h, 0x15171a);
     for (i = 0; i < ARRAY_SIZE(fb_defs) && nbtn < MAX_BTNS; i++) {
