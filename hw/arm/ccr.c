@@ -70,11 +70,19 @@
 #include "qemu/timer.h"
 
 /*
- * RAM sizing: not yet confirmed from a real memory map/config file --
- * this is the BeagleBoard (non-XM) reference default for OMAP3530.
- * Revisit if boot behavior suggests a mismatch.
+ * RAM sizing: strapped, not fixed. The boot IFS's kernel startup program
+ * reads the same GPIO2 straps as hwid and calls add_ram(0x80000000, size)
+ * with 256 MB or 512 MB (disassembly of _startup_program.bin, investigations
+ * LOG 2026-12-12), so the emulated SDRAM follows variant/hwrev too:
+ *   variants 2, 3, 6, 7, 8        -> 512 MB
+ *   variant 5, hwrev > 3 (rev D+) -> 512 MB, hwrev 0-3 -> 256 MB
+ *   everything else               -> 256 MB
+ * (hwid prints RAM_SIZE=512 for variant 3 at any revision, the kernel
+ * startup only above revision C: the larger is used, which is harmless when
+ * the guest adds less.) Our unit: variant 5, rev E (5) = 512 MB.
  */
-#define CCR_SDRAM_SIZE    (256 * 1024 * 1024)
+#define CCR_SDRAM_256M    (256 * 1024 * 1024)
+#define CCR_SDRAM_512M    (512 * 1024 * 1024)
 
 struct ccr_s {
     struct omap_mpu_state_s *cpu;
@@ -91,8 +99,10 @@ struct ccr_s {
  *   variant bit0..3 = flat GPIO lines 36, 37, 38, 45
  *   hwrev   bit0..3 = flat GPIO lines 39, 40, 42, 46
  * Default 0/0 = "MY=12 RADIO_TYPE=ECR DATA_FLASH=FALSE" (all pins low, the
- * historical behaviour). variant=5,hwrev=0 = MY13 CCR with data flash,
- * 256 MB, HW_REVISION=SAMPLE. Any DATA_FLASH=TRUE variant needs a second
+ * historical behaviour). variant=5,hwrev=5 = MY13 CCR with data flash,
+ * 512 MB, HW_REVISION=E (our unit); hwrev=0 is the earlier 256 MB
+ * "SAMPLE" board. hwrev names: 0 SAMPLE, 1-4 A-D, 5 E, 6-8 F-H, 9 J,
+ * 10 K, 11 L, 12 M, 13 N, 14 P, 15 R. Any DATA_FLASH=TRUE variant needs a second
  * SD image (-drive if=sd,index=1) carrying partition type 183 (QNX6),
  * or startup_ccr.sh's MOUNT_DATA_FLASH gives up and shuts the guest down.
  */
@@ -106,6 +116,22 @@ typedef struct CcrMachineState {
 
 #define TYPE_CCR_MACHINE MACHINE_TYPE_NAME("ccr")
 OBJECT_DECLARE_SIMPLE_TYPE(CcrMachineState, CCR_MACHINE)
+
+static uint64_t ccr_sdram_size(const CcrMachineState *cms)
+{
+    switch (cms->variant) {
+    case 2:
+    case 3:
+    case 6:
+    case 7:
+    case 8:
+        return CCR_SDRAM_512M;
+    case 5:
+        return cms->hwrev > 3 ? CCR_SDRAM_512M : CCR_SDRAM_256M;
+    default:
+        return CCR_SDRAM_256M;
+    }
+}
 
 static char *ccr_get_hostfs(Object *obj, Error **errp)
 {
@@ -370,7 +396,8 @@ static void ccr_init(MachineState *machine)
      * does and doesn't model.
      */
     Chardev *p17fake_chr = p17fake_chr_new("p17fake-uart4");
-    s->cpu = omap3_mpu_init(sysmem, omap3430, CCR_SDRAM_SIZE,
+    s->cpu = omap3_mpu_init(sysmem, omap3430,
+                            ccr_sdram_size(CCR_MACHINE(machine)),
                             serial_hd(0), serial_hd(1), serial_hd(2),
                             p17fake_chr);
 
