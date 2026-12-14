@@ -381,3 +381,20 @@ bool ccr_panel_cursor_get(int *x, int *y, bool *moved)
     cur_moved = false;
     return cur_x >= 0;
 }
+
+static uint32_t cur_patch[CCR_CURSOR_PATCH * CCR_CURSOR_PATCH];
+static int cur_patch_x = -1, cur_patch_y = -1;
+
+uint32_t *ccr_panel_cursor_patch_buf(int cx, int cy)
+{
+    cur_patch_x = cx;
+    cur_patch_y = cy;
+    return cur_patch;
+}
+
+const uint32_t *ccr_panel_cursor_patch(int *cx, int *cy)
+{
+    *cx = cur_patch_x;
+    *cy = cur_patch_y;
+    return cur_patch_x >= 0 ? cur_patch : NULL;
+}

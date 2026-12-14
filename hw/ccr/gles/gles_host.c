@@ -745,26 +745,22 @@ static size_t gh_compose(uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h)
 }
 
 /*
- * GLH_DISCONNECT already bumps gh_global_seq itself, so a disconnecting
- * client's layer drops out on the very next poll without needing this.
- * Kept as a cheap, harmless belt-and-suspenders recompose on a short timer
- * regardless of gh_global_seq, in case some future path changes a client's
- * state without bumping it.
+ * Compose only when some client's snapshot slot changed: gh_compose() reads
+ * nothing but c->snap / snap_w / snap_h, and the only writers of those
+ * (GLH_SNAPSHOT, GLH_DISCONNECT) both bump gh_global_seq; clients are never
+ * removed from gh_clients.  (Until 2026-12-13 there was also an unconditional
+ * recompose every 250 ms "in case some future path forgets the bump"; it made
+ * the display recompose the whole frame 4x/s while idle.  A new path that
+ * changes a snapshot must bump gh_global_seq.)
  */
-#define GH_FORCE_RECOMPOSE_US (250 * 1000)
-static int64_t gh_last_forced_us;
-
 size_t gles_host_take_frame(uint32_t *last_seq, uint8_t *dst, size_t cap,
                             uint32_t *w, uint32_t *h)
 {
     size_t n = 0;
-    int64_t now;
 
     g_once(&gh_once, gh_init_once, NULL);
     qemu_mutex_lock(&gh_lock);
-    now = g_get_monotonic_time();
-    if (gh_global_seq != *last_seq || now - gh_last_forced_us > GH_FORCE_RECOMPOSE_US) {
-        gh_last_forced_us = now;
+    if (gh_global_seq != *last_seq) {
         n = gh_compose(dst, cap, w, h);
         if (n) {
             *last_seq = gh_global_seq;

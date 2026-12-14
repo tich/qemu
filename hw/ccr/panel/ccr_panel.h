@@ -29,5 +29,14 @@ void ccr_panel_pointer(int x, int y, bool down);
 /* Host pointer position in console pixels, drawn as a dot by the display (cocoa shows no cursor). */
 void ccr_panel_cursor_set(int x, int y);
 bool ccr_panel_cursor_get(int *x, int *y, bool *moved);
+/*
+ * Pixels under the pointer marker, saved by the display right before it draws the dot, so a
+ * screen reader (ccr_screen.c) can describe the frame without the marker in it.  The patch is
+ * CCR_CURSOR_PATCH x CCR_CURSOR_PATCH x8r8g8b8 pixels centred on (cx, cy); pixels outside the
+ * surface are left untouched.  ccr_panel_cursor_patch() returns NULL if nothing is saved.
+ */
+#define CCR_CURSOR_PATCH 11
+uint32_t *ccr_panel_cursor_patch_buf(int cx, int cy);
+const uint32_t *ccr_panel_cursor_patch(int *cx, int *cy);
 
 #endif

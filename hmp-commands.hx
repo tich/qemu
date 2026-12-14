@@ -790,6 +790,23 @@ SRST
 ERST
 
     {
+        .name       = "ccr_screen",
+        .args_type  = "op:s?,a:i?,b:i?,c:i?,d:i?,e:i?,f:i?",
+        .params     = "[info|hash x y w h|grid [cols rows [x y w h]]|gray x y w h [step]|rgb x y w h [step]]",
+        .help       = "CCR: describe the head-unit screen as text (hashes, ASCII grid, base64 pixels); writes no file",
+        .cmd        = hmp_ccr_screen,
+    },
+
+SRST
+``ccr_screen`` [*op* ...]
+  Describe the composed head-unit frame as text on the monitor, without
+  writing a file or touching the display window. ``info`` (default) prints
+  a whole-frame hash and a grid of per-cell hashes; ``hash`` one region's
+  hash; ``grid`` an ASCII luminance picture; ``gray``/``rgb`` a (box-
+  downscaled) region's pixels as base64.
+ERST
+
+    {
         .name       = "mouse_set",
         .args_type  = "index:i",
         .params     = "index",

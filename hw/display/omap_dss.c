@@ -122,6 +122,8 @@ struct OmapDssState {
     QemuConsole *con;
     int invalidate;
     bool vid_was_on;
+    /* head-unit rows the last refresh rewrote in the surface (-1: none, the frame was unchanged) */
+    int rep_first, rep_last;
     /* latest host-rendered (GLES offload) frame: the HMI window, a synthetic VID1 layer */
     uint32_t *gl_buf;
     uint32_t gl_w, gl_h, gl_seq;
@@ -314,11 +316,20 @@ static void omap_dss_write(void *opaque, hwaddr addr, uint64_t value,
             (unsigned) value);
 #endif
 
-    s->regs[aligned / 4] = v;
-
-    if (aligned >= DISPC_BASE && aligned < DISPC_BASE + 0x400) {
+    /*
+     * Repaint when a DISPC register that shapes the picture actually changes.  Interrupt
+     * bookkeeping (SYSCONFIG/SYSSTATUS/IRQSTATUS/IRQENABLE, written every frame by the guest's
+     * vsync handler) and same-value rewrites (e.g. a GOLCD write: GO is cleared above) leave
+     * the picture as it is; framebuffer memory changes are tracked separately (dirty bitmap).
+     */
+    if (aligned >= DISPC_BASE && aligned < DISPC_BASE + 0x400 &&
+        aligned != DISPC_BASE + 0x10 && aligned != DISPC_SYSSTATUS &&
+        aligned != DISPC_IRQSTATUS && aligned != DISPC_IRQENABLE &&
+        s->regs[aligned / 4] != v) {
         s->invalidate = 1;
     }
+
+    s->regs[aligned / 4] = v;
 
     omap_dss_update_irq(s);
 }
@@ -1129,6 +1140,29 @@ static bool omap_dss_compose(OmapDssState *s, DisplaySurface *surface,
     return true;
 }
 
+/*
+ * Did the guest write the GFX framebuffer (s->fbsection) since the last check?  Reads and
+ * clears the VGA dirty bits of the section, exactly as framebuffer_update_display() does, so
+ * a write is reported once.  No section (not RAM / never mapped) counts as dirty.
+ */
+static bool omap_dss_gfx_dirty(OmapDssState *s)
+{
+    MemoryRegionSection *sec = &s->fbsection;
+    DirtyBitmapSnapshot *snap;
+    hwaddr len;
+    bool dirty;
+
+    if (!sec->mr) {
+        return true;
+    }
+    len = int128_get64(sec->size);
+    snap = memory_region_snapshot_and_clear_dirty(sec->mr, sec->offset_within_region, len,
+                                                  DIRTY_MEMORY_VGA);
+    dirty = memory_region_snapshot_get_dirty(sec->mr, snap, sec->offset_within_region, len);
+    g_free(snap);
+    return dirty;
+}
+
 static bool omap_dss_gfx_update_screen(void *opaque)
 {
     OmapDssState *s = opaque;
@@ -1141,6 +1175,7 @@ static bool omap_dss_gfx_update_screen(void *opaque)
     hwaddr base;
     bool gfx_off;
 
+    s->rep_first = s->rep_last = -1;
     if (!(s->regs[DISPC_CONTROL / 4] & 1)) {
         return true;                    /* LCDENABLE clear */
     }
@@ -1271,8 +1306,26 @@ static bool omap_dss_gfx_update_screen(void *opaque)
             s->invalidate = 1;
             s->vid_was_on = vid_on;
         }
-        if (vid_on) {
-            s->invalidate = 1;      /* redraw GFX, then overlay: the overlays are CPU-drawn */
+        /*
+         * The overlays are CPU-drawn into the surface on top of the GFX pixels, and
+         * omap_dss_compose() reads GFX back out of the surface, so a compose always needs a
+         * full GFX redraw first (the reason this used to be forced on every refresh).  But
+         * when nothing the frame is made of changed, the surface already holds exactly this
+         * frame: skip the redraw + compose (it was ~half of QEMU's idle CPU with the HMI up).
+         * Repaint when: s->invalidate (a picture register changed, resize, the UI backend asked,
+         * a new host-GL frame, the pointer moved, an overlay switched on/off); a guest VID1/VID2
+         * pipe is on (their buffers are not dirty-tracked); the GFX palette is used (the CLUT
+         * lives in guest memory, not tracked either); the GFX framebuffer memory was written.
+         */
+        if (vid_on && !s->invalidate &&
+            (omap_dss_pipe_on_lcd(s, OMAP_DSS_L_VID1) ||
+             omap_dss_pipe_on_lcd(s, OMAP_DSS_L_VID2) ||
+             (!gfx_off && format <= 0x3) ||
+             (!gfx_off && omap_dss_gfx_dirty(s)))) {
+            s->invalidate = 1;
+        }
+        if (vid_on && !s->invalidate) {
+            return true;            /* unchanged: s->rep_first stays -1, nothing to update */
         }
     }
     first = 0;
@@ -1355,6 +1408,8 @@ static bool omap_dss_gfx_update_screen(void *opaque)
     }
     if (first >= 0) {
         qemu_console_update(s->con, 0, first, width, last - first + 1);
+        s->rep_first = first;
+        s->rep_last = last;
     }
     s->invalidate = 0;
 
@@ -1377,6 +1432,8 @@ static bool omap_dss_gfx_update(void *opaque)
     inv = s->invalidate;
     ret = omap_dss_gfx_update_screen(opaque);
     surface = qemu_console_surface(s->con);
+    top = s->panel_top;
+    bool panel_drew = false;
 
     if (ph && top && surface_height(surface) == top + ph && surface_width(surface) >= 1) {
         bool d = ccr_panel_take_dirty();
@@ -1386,12 +1443,43 @@ static bool omap_dss_gfx_update(void *opaque)
                            surface_stride(surface), surface_width(surface));
             s->panel_surface = surface;
             qemu_console_update(s->con, 0, top, surface_width(surface), ph);
+            panel_drew = true;
         }
     }
-    if (cshow && surface_bits_per_pixel(surface) == 32) {
+    /*
+     * Rows rewritten just now hold no old dot: s->rep_first..rep_last of the head-unit image
+     * (none when the frame was unchanged and the compose was skipped), plus the strip when it
+     * was redrawn.  Everywhere else the surface still holds the dot drawn last time.
+     */
+#define REPAINTED(yy) ((s->rep_first >= 0 && (yy) >= s->rep_first && (yy) <= s->rep_last) || \
+                       (panel_drew && top && (yy) >= top))
+    bool dot_hit = (s->rep_first >= 0 && s->rep_first <= cy + cr + 1 &&
+                    s->rep_last >= cy - cr - 1) ||
+                   (panel_drew && top && cy + cr + 1 >= top);
+
+    /* an unchanged frame still has the dot: nothing to draw, nothing for the window to redo */
+    if (cshow && surface_bits_per_pixel(surface) == 32 && (dot_hit || cmoved)) {
         /* pointer marker: white dot with a dark rim (the cocoa window shows no host cursor) */
         int w = surface_width(surface), h = surface_height(surface), x, y;
 
+        if (dot_hit) {  /* keep what the dot covers, for ccr_screen (reads the frame without
+                         * it): only rows just repainted, the others still hold the old save */
+            uint32_t *save = ccr_panel_cursor_patch_buf(cx, cy);
+
+            QEMU_BUILD_BUG_ON(CCR_CURSOR_PATCH != 11);  /* 2 * (cr + 1) + 1 */
+            for (y = cy - cr - 1; y <= cy + cr + 1; y++) {
+                if (!REPAINTED(y)) {
+                    continue;
+                }
+                for (x = cx - cr - 1; x <= cx + cr + 1; x++) {
+                    if (x >= 0 && y >= 0 && x < w && y < h) {
+                        save[(y - (cy - cr - 1)) * CCR_CURSOR_PATCH + (x - (cx - cr - 1))] =
+                            ((uint32_t *)(surface_data(surface) +
+                                          (size_t)y * surface_stride(surface)))[x];
+                    }
+                }
+            }
+        }
         for (y = cy - cr - 1; y <= cy + cr + 1; y++) {
             for (x = cx - cr - 1; x <= cx + cr + 1; x++) {
                 int d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
@@ -1405,6 +1493,7 @@ static bool omap_dss_gfx_update(void *opaque)
         }
         qemu_console_update(s->con, cx - cr - 1, cy - cr - 1, 2 * cr + 3, 2 * cr + 3);
     }
+#undef REPAINTED
     return ret;
 }
 
