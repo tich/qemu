@@ -42,15 +42,39 @@
  *   (omap3_sdma_set_level_sync(), one 16-element packet per service, for
  *   as long as the line is high), so the buffer fills to within one
  *   threshold of full and is topped up each time the serializer drains it.
- * - The serializer: while transmitting (XRST && !XDISABLE) the host audio
- *   voice's callback pops whole frames and plays them. Pacing therefore
- *   comes from the host backend's consumption (real time for coreaudio,
- *   QEMU's virtual clock for the wav/none backends), not from a guess and
- *   not from the guest clock (which drifts, STATUS: ~0.1x when idle):
- *   the guest's own DMA ring and fragment IRQs advance exactly as fast as
- *   the samples are played. A frame the buffer cannot supply (DMA
- *   stopped) plays as silence and is counted as an underflow, so this
- *   voice never holds the other voices back (LOG (120)).
+ * - The serializer: while transmitting (XRST && !XDISABLE) a 1 ms
+ *   QEMU_CLOCK_REALTIME tick pops whole frames from the TX buffer at the
+ *   programmed frame rate -- a few dozen per tick, as silicon shifts them
+ *   out continuously -- into a host-side FIFO (~60 ms); the host audio
+ *   voice's callback plays from that FIFO. A frame the TX buffer cannot
+ *   supply (DMA stopped/late) is serialized as silence and counted as an
+ *   underflow, as on silicon.
+ *   Why not pop straight from the voice callback (LOG (121) did): the
+ *   backend asks in bursts (coreaudio at 48 kHz: 1115-2048 frames per
+ *   callback, ~70 callbacks/s), and each popped frame re-raises the DMA
+ *   request, so the SDMA raced through more than a whole io-audio
+ *   fragment (1024 frames) in zero guest time. io-audio's software mixer
+ *   only writes one fragment ahead of the DMA, so it read unmixed zeros,
+ *   and a burst crossing two fragment ends merged their two end-of-frame
+ *   IRQs into one (IRQSTATUS is a level): io-audio counts fragments by
+ *   IRQ, so its mixer stayed a fragment behind the DMA for the rest of the
+ *   stream = silence until the end (McBSP1's `wave -a0:1` dying after
+ *   0.8-2.7 s, LOG (123)). With the tick, ~1 ms of frames moves
+ *   at once (at most 8 ms when the main loop runs a tick late and it
+ *   catches up), so the guest sees one fragment IRQ per 21 ms as on the
+ *   unit.
+ *   Long-term pacing still comes from the backend: the tick stops filling
+ *   while the FIFO is at its target level (so the wav/none backends,
+ *   which consume by QEMU's virtual clock, slow the serializer down), and
+ *   adds 1/8 while the FIFO is under half of it (backend clock slightly
+ *   faster than the host's, or a main-loop stall). The callback plays
+ *   silence until the FIFO first reaches the target (prebuffer); a later
+ *   request bigger than the FIFO holds (QEMU's audio timer runs on the
+ *   guest's virtual clock, which can lag real time) is padded with just
+ *   the missing frames and counted as a host underrun. It always supplies
+ *   exactly what it is asked for, so this voice never holds the other
+ *   voices back (LOG (120)). While the VM is stopped the tick moves nothing. After TX stops
+ *   the voice plays out what the FIFO still holds, then goes inactive.
  * - Format: words per frame = XFRLEN1+1 (+ XFRLEN2+1 when XPHASE), each
  *   XWDLEN1/2 bits (8/12/16/20/24/32), restricted to the XCER-enabled
  *   slots when MCR2.XMCM selects multichannel; XCOMPAND mu-law/A-law
@@ -90,6 +114,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/arm/omap.h"
 #include "qemu/timer.h"
+#include "system/runstate.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3McbspState, OMAP3_MCBSP)
 
@@ -161,6 +186,12 @@ static const hwaddr mcbsp_xcer[8] = {
 #define MCBSP_MAX_SLOTS  256        /* 2 phases x 128 words */
 #define MCBSP_RX_FALLBACK_NS 100000 /* RX packet period when the rate is unknown */
 
+/* serializer clock and host FIFO (file comment) */
+#define MCBSP_TICK_NS        (1 * SCALE_MS)   /* serializer tick, real time */
+#define MCBSP_TICK_MAX_NS    (8 * SCALE_MS)   /* at most this much audio per tick (late ticks catch up; << a 21 ms fragment) */
+#define MCBSP_CREDIT_MAX_NS  (50 * SCALE_MS)  /* catch-up after a stall, at most */
+#define MCBSP_FIFO_MS        60               /* host FIFO target level */
+
 typedef struct McbspFmt {
     uint32_t rate;          /* frames per second; 0 = unknown */
     const char *rate_src;
@@ -200,9 +231,22 @@ struct Omap3McbspState {
     bool voice_on;
     bool be_failed;
 
+    /* serializer clock + host FIFO of played frames (host format) */
+    QEMUTimer *tx_timer;
+    int64_t tx_last_ns;
+    uint64_t tx_credit;         /* frames due, in units of 1/1e9 frame */
+    uint8_t *hfifo;
+    uint32_t hfifo_frame;       /* bytes per host frame in hfifo */
+    uint32_t hfifo_cap, hfifo_head, hfifo_count, hfifo_target;  /* frames */
+    bool hfifo_prebuf;
+    bool host_in_underrun;
+
     /* per-run statistics */
     uint64_t words_in, frames_out, underflow_frames, underflows;
     uint64_t overflow_words, flushed_words;
+    uint64_t host_underruns, host_underrun_frames;
+    uint32_t hfifo_min;         /* lowest FIFO level seen while playing */
+    uint32_t host_max_req;      /* largest single backend request, frames */
     uint32_t peak;
     uint64_t zc;
     int last_sign;
@@ -541,94 +585,176 @@ static void mcbsp_note(Omap3McbspState *s, int32_t v)
 }
 
 /*
- * QEMU's audio timer asks for `avail` bytes. Each host frame is one McBSP
- * frame popped from the TX buffer (popping re-raises the DMA request, so
- * the guest's ring refills synchronously as it plays); a frame the buffer
- * cannot supply is silence. Exactly `avail` is always supplied while
- * transmitting, so this voice never holds the mixer back (LOG (120)).
+ * The serializer: pop one McBSP frame from the TX buffer (popping re-raises
+ * the DMA request, so the guest's ring refills synchronously) or, if the
+ * buffer cannot supply one, a frame of silence (underflow), and append it
+ * to the host FIFO in the voice's format.
+ */
+static void mcbsp_serialize_frame(Omap3McbspState *s)
+{
+    const McbspFmt *f = &s->fmt;
+    unsigned bps = f->container / 8, k;
+    uint8_t *p = s->hfifo +
+        ((s->hfifo_head + s->hfifo_count) % s->hfifo_cap) * s->hfifo_frame;
+
+    s->hfifo_count++;
+    if (s->tx_count < f->words) {
+        memset(p, 0, s->hfifo_frame);
+        s->underflow_frames++;
+        if (!s->in_underflow) {
+            s->in_underflow = true;
+            s->underflows++;
+            MCBSP_TRACE_DATA(s, "TX underflow begins (buffer %u words)",
+                             s->tx_count);
+        }
+        return;
+    }
+    if (s->in_underflow) {
+        s->in_underflow = false;
+        MCBSP_TRACE_DATA(s, "TX underflow ends");
+    }
+    for (k = 0; k < f->words; k++) {
+        uint32_t w = s->txbuf[s->tx_head];
+
+        s->tx_head = (s->tx_head + 1) % s->buf_words;
+        s->tx_count--;
+        if (k < f->out_ch) {
+            int32_t v = mcbsp_sample(f, f->wl[k], w);
+
+            if (bps == 2) {
+                stw_le_p(p + k * 2, v);
+            } else {
+                stl_le_p(p + k * 4, v);
+            }
+            if (k == 0) {
+                mcbsp_note(s, v);
+            }
+        }
+    }
+    s->frames_out++;
+    if (!s->tx_count) {
+        MCBSP_TRACE_DATA(s, "TX buffer empty");
+    }
+    mcbsp_tx_update_drq(s);     /* may refill synchronously */
+}
+
+/*
+ * The serializer clock (file comment): every MCBSP_TICK_NS of real time,
+ * shift out the frames due at the programmed rate -- at most
+ * MCBSP_TICK_MAX_NS worth, never past the FIFO's target level.
+ */
+static void mcbsp_tx_tick(void *opaque)
+{
+    Omap3McbspState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int64_t elapsed = now - s->tx_last_ns;
+    uint64_t n, cap, room;
+
+    if (!s->tx_running || !s->hfifo) {
+        return;
+    }
+    timer_mod(s->tx_timer, now + MCBSP_TICK_NS);
+    s->tx_last_ns = now;
+    if (!runstate_is_running() || elapsed <= 0) {
+        return;
+    }
+    if (s->hfifo_count < s->hfifo_target / 2) {
+        elapsed += elapsed / 8;
+    }
+    s->tx_credit = MIN(s->tx_credit + (uint64_t)elapsed * s->fmt.rate,
+                       (uint64_t)MCBSP_CREDIT_MAX_NS * s->fmt.rate);
+    n = s->tx_credit / NANOSECONDS_PER_SECOND;
+    cap = MAX((uint64_t)MCBSP_TICK_MAX_NS * s->fmt.rate /
+              NANOSECONDS_PER_SECOND, 1);
+    room = s->hfifo_count < s->hfifo_target
+           ? s->hfifo_target - s->hfifo_count : 0;
+    if (n > room) {
+        n = room;
+        s->tx_credit = 0;       /* backend slower than real time: follow it */
+    }
+    n = MIN(n, cap);
+    s->tx_credit -= MIN(s->tx_credit, n * NANOSECONDS_PER_SECOND);
+    while (n-- && s->tx_running) {   /* a DMA write can't stop TX, but be safe */
+        mcbsp_serialize_frame(s);
+    }
+#if MCBSP_DEBUG & 2
+    if (now - s->dbg_last_ns >= NANOSECONDS_PER_SECOND) {
+        MCBSP_TRACE(s, "TX last %.2f s: %" PRIu64 " words in, %" PRIu64
+                    " frames out, buffer %u/%u, underflow frames %" PRIu64
+                    ", host FIFO %u/%u (min %u), host underruns %" PRIu64,
+                    (now - s->dbg_last_ns) / 1e9,
+                    s->words_in - s->dbg_words_in,
+                    s->frames_out - s->dbg_frames_out,
+                    s->tx_count, s->buf_words, s->underflow_frames,
+                    s->hfifo_count, s->hfifo_target, s->hfifo_min,
+                    s->host_underruns);
+        s->dbg_last_ns = now;
+        s->dbg_words_in = s->words_in;
+        s->dbg_frames_out = s->frames_out;
+    }
+#endif
+}
+
+/*
+ * QEMU's audio timer asks for `avail` bytes: play them from the host FIFO.
+ * Exactly `avail` is always supplied while active (silence while
+ * prebuffering or short), so this voice never holds the mixer back (LOG
+ * (120)); it goes inactive once TX has stopped and the FIFO is played out.
  */
 static void mcbsp_out_cb(void *opaque, int avail)
 {
     Omap3McbspState *s = opaque;
-    const McbspFmt *f = &s->fmt;
-    unsigned bps = f->container / 8, hframe = bps * f->out_ch;
+    unsigned hframe = s->hfifo_frame;
     uint8_t buf[4096];
 
-    if (!s->tx_running) {
+    if (!hframe || (!s->tx_running && !s->hfifo_count)) {
         mcbsp_voice_active(s, false);
         return;
     }
+    s->host_max_req = MAX(s->host_max_req, (uint32_t)avail / hframe);
+    if (s->hfifo_prebuf &&
+        (s->hfifo_count >= s->hfifo_target || !s->tx_running)) {
+        s->hfifo_prebuf = false;
+        s->hfifo_min = s->hfifo_count;
+    }
     while (avail >= (int)hframe) {
-        unsigned n = MIN((unsigned)avail, sizeof(buf)) / hframe, i, k;
-        size_t done;
+        unsigned n = MIN((unsigned)avail, sizeof(buf)) / hframe, k = 0, i;
+        size_t done, taken;
 
-        for (i = 0; i < n; i++) {
-            uint8_t *p = buf + i * hframe;
-
-            if (s->tx_count < f->words) {
-                memset(p, 0, hframe);
-                s->underflow_frames++;
-                if (!s->in_underflow) {
-                    s->in_underflow = true;
-                    s->underflows++;
-                    MCBSP_TRACE_DATA(s, "TX underflow begins (buffer %u words)",
-                                     s->tx_count);
-                }
-                continue;
+        if (!s->hfifo_prebuf) {
+            k = MIN(n, s->hfifo_count);
+            for (i = 0; i < k; i++) {
+                memcpy(buf + i * hframe, s->hfifo +
+                       ((s->hfifo_head + i) % s->hfifo_cap) * hframe, hframe);
             }
-            if (s->in_underflow) {
-                s->in_underflow = false;
-                MCBSP_TRACE_DATA(s, "TX underflow ends");
-            }
-            for (k = 0; k < f->words; k++) {
-                uint32_t w = s->txbuf[s->tx_head];
-
-                s->tx_head = (s->tx_head + 1) % s->buf_words;
-                s->tx_count--;
-                if (k < f->out_ch) {
-                    int32_t v = mcbsp_sample(f, f->wl[k], w);
-
-                    if (bps == 2) {
-                        stw_le_p(p + k * 2, v);
-                    } else {
-                        stl_le_p(p + k * 4, v);
-                    }
-                    if (k == 0) {
-                        mcbsp_note(s, v);
-                    }
+            if (k < n && s->tx_running) {
+                /* host-side underrun: the backend asked for more than the
+                 * FIFO holds. Pad just the missing frames (no new prebuffer:
+                 * that would turn a short gap into a 60 ms one); the tick's
+                 * catch-up refills the FIFO. */
+                s->host_underrun_frames += n - k;
+                if (!s->host_in_underrun) {
+                    s->host_in_underrun = true;
+                    s->host_underruns++;
                 }
             }
-            s->frames_out++;
-            if (!s->tx_count) {
-                MCBSP_TRACE_DATA(s, "TX buffer empty");
-            }
-            mcbsp_tx_update_drq(s);     /* may refill synchronously */
         }
+        memset(buf + k * hframe, 0, (n - k) * hframe);
         done = audio_be_write(s->be, s->voice, buf, n * hframe);
+        taken = MIN(done / hframe, k);      /* FIFO frames really played */
+        s->hfifo_head = (s->hfifo_head + taken) % s->hfifo_cap;
+        s->hfifo_count -= taken;
+        if (!s->hfifo_prebuf) {
+            if (k == n) {
+                s->host_in_underrun = false;
+            }
+            s->hfifo_min = MIN(s->hfifo_min, s->hfifo_count);
+        }
         if (done < n * hframe) {
-            /* the backend took less than it offered: those frames are gone */
-            s->underflow_frames += (n * hframe - done) / hframe;
-            break;
+            break;      /* the backend is full; the rest stays queued */
         }
         avail -= n * hframe;
     }
-#if MCBSP_DEBUG & 2
-    {
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-
-        if (now - s->dbg_last_ns >= NANOSECONDS_PER_SECOND) {
-            MCBSP_TRACE(s, "TX last %.2f s: %" PRIu64 " words in, %" PRIu64
-                        " frames out, buffer %u/%u, underflow frames %" PRIu64,
-                        (now - s->dbg_last_ns) / 1e9,
-                        s->words_in - s->dbg_words_in,
-                        s->frames_out - s->dbg_frames_out,
-                        s->tx_count, s->buf_words, s->underflow_frames);
-            s->dbg_last_ns = now;
-            s->dbg_words_in = s->words_in;
-            s->dbg_frames_out = s->frames_out;
-        }
-    }
-#endif
 }
 
 static bool mcbsp_open_voice(Omap3McbspState *s)
@@ -672,6 +798,13 @@ static bool mcbsp_open_voice(Omap3McbspState *s)
     s->voice_rate = f->rate;
     s->voice_ch = f->out_ch;
     s->voice_bits = f->container;
+    /* a new host format: what the FIFO still holds is of the old one */
+    s->hfifo_frame = f->container / 8 * f->out_ch;
+    s->hfifo_target = MAX((uint64_t)f->rate * MCBSP_FIFO_MS / 1000, 64);
+    s->hfifo_cap = s->hfifo_target + (uint32_t)((uint64_t)f->rate *
+                   MCBSP_TICK_MAX_NS / NANOSECONDS_PER_SECOND) + 1;
+    s->hfifo = g_realloc(s->hfifo, (size_t)s->hfifo_cap * s->hfifo_frame);
+    s->hfifo_head = s->hfifo_count = 0;
     return true;
 }
 
@@ -688,6 +821,10 @@ static void mcbsp_tx_start(Omap3McbspState *s)
     s->zc = 0;
     s->last_sign = 0;
     s->in_underflow = false;
+    s->host_underruns = s->host_underrun_frames = 0;
+    s->host_in_underrun = false;
+    s->hfifo_min = 0;
+    s->host_max_req = 0;
     s->dbg_last_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     s->dbg_words_in = s->dbg_frames_out = 0;
     if (!mcbsp_fmt_playable(&s->fmt)) {
@@ -702,8 +839,13 @@ static void mcbsp_tx_start(Omap3McbspState *s)
     if (!mcbsp_open_voice(s)) {
         return;
     }
-    qemu_log("%s: TX start: %s, buffer %u words (%u queued)\n",
-             mcbsp_id(s), desc, s->buf_words, s->tx_count);
+    qemu_log("%s: TX start: %s, buffer %u words (%u queued), host FIFO "
+             "%u frames\n", mcbsp_id(s), desc, s->buf_words, s->tx_count,
+             s->hfifo_target);
+    s->hfifo_prebuf = true;
+    s->tx_credit = 0;
+    s->tx_last_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    timer_mod(s->tx_timer, s->tx_last_ns + MCBSP_TICK_NS);
     mcbsp_voice_active(s, true);
 }
 
@@ -712,14 +854,22 @@ static void mcbsp_tx_stop(Omap3McbspState *s)
     double secs = s->fmt.rate ? (double)s->frames_out / s->fmt.rate : 0;
 
     s->tx_running = false;
-    mcbsp_voice_active(s, false);
+    timer_del(s->tx_timer);
+    /* the voice plays out what the FIFO holds, then goes inactive */
+    if (!s->hfifo_count) {
+        mcbsp_voice_active(s, false);
+    }
     qemu_log("%s: TX stop: guest wrote %" PRIu64 " words, played %" PRIu64
              " frames (%.2f s at %u Hz), underflow %" PRIu64 " frames in %"
              PRIu64 " gap(s), overflow %" PRIu64 " words, buffer left %u words, "
-             "peak %u, ch0 ~%.1f Hz\n", mcbsp_id(s), s->words_in, s->frames_out,
-             secs, s->fmt.rate, s->underflow_frames, s->underflows,
-             s->overflow_words, s->tx_count, s->peak,
-             secs > 0 ? s->zc / 2.0 / secs : 0.0);
+             "peak %u, ch0 ~%.1f Hz; host FIFO: underruns %" PRIu64 " (%" PRIu64
+             " frames), lowest level %u/%u frames, largest request %u frames\n",
+             mcbsp_id(s), s->words_in,
+             s->frames_out, secs, s->fmt.rate, s->underflow_frames,
+             s->underflows, s->overflow_words, s->tx_count, s->peak,
+             secs > 0 ? s->zc / 2.0 / secs : 0.0, s->host_underruns,
+             s->host_underrun_frames, s->hfifo_min, s->hfifo_target,
+             s->host_max_req);
 }
 
 /* XRST/XDISABLE/XDMAEN/threshold changed: start/stop + DMA request. */
@@ -1067,6 +1217,9 @@ static void omap3_mcbsp_reset(DeviceState *dev)
 
     s->tx_head = s->tx_count = 0;
     s->tx_running = false;
+    timer_del(s->tx_timer);
+    s->hfifo_head = s->hfifo_count = 0;
+    mcbsp_voice_active(s, false);
     s->tx_level = false;
     qemu_set_irq(s->tx_drq, 0);
     s->rx_running = false;
@@ -1091,6 +1244,7 @@ static void omap3_mcbsp_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->tx_drq);
     sysbus_init_irq(sbd, &s->rx_drq);
     s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcbsp_rx_timer_cb, s);
+    s->tx_timer = timer_new_ns(QEMU_CLOCK_REALTIME, mcbsp_tx_tick, s);
     memory_region_init_io(&s->iomem, OBJECT(dev), &omap3_mcbsp_ops, s,
                           "omap3-mcbsp", OMAP3_MCBSP_REGION_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);
