@@ -62,15 +62,49 @@ static bool aqa_on_msg(struct V850FakeState *s, const V850FakeModule *self, cons
     static const uint8_t zero[4];
 
     switch (m->id) {
-    case 0x42:
+    case 0x42: {
+        /*
+         * CONNECT_ACK echoes the request's [mode, 1, type, 0] plus a fifth byte. MM_Service
+         * (the media sources, ladr 0xd0: mode 0x6c = USB, 0x6b, 0x76, 0x6e, 0x77) depends
+         * on it: CMediaService::OnMode (FUN_0012eb44) parses op 0x20 as five bytes
+         * (FUN_0020e7dc), maps byte 0 to its device (FUN_0020d170; an unknown mode = device
+         * 9 = connect fails -> DISCONNECT + MUTE), runs that device's OnConnectCommand and
+         * answers 0x22 (its "connect confirm"); byte 4 == 1 is stored per device
+         * (FUN_00126174, +0x2c; meaning not decoded, 0 here). The V850's own sources read
+         * byte 0 of 0x824 (= wire 0x20) as their mode too (FUN_00089e28). AQA ignores the
+         * payload (LOG (118)). LOG (125).
+         */
+        uint8_t ack[5] = { m->data[0], m->data[1], m->data[2], m->data[3], 0 };
         cue_path.connected = true;
         cue_path.owner = m->src;
-        cue_path_log(self, m, "audio-path CONNECT, replying 0x20 (CONNECT_ACK)");
-        v850fake_reply(s, self, m, 0x20, zero, 2);
+        cue_path_log(self, m, "audio-path CONNECT, replying 0x20 (CONNECT_ACK, mode echoed)");
+        v850fake_reply(s, self, m, 0x20, ack, sizeof(ack));
         return true;
+    }
     case 0x22:
         cue_path.unmuted = true;
         cue_path_log(self, m, "audio-path UNMUTE (no reply)");
+        /*
+         * For MM_Service (ladr 0xd0) this op is its "connect confirm" (FUN_0020d98c, sent
+         * after CMediaDevice::OnConnectCommand succeeded). The mode manager then tells
+         * HMI_AL the new main source with 12 52 55 [mode][sub]; without it the HMI keeps
+         * showing FM while the media source plays. Measured (LOG (125)): V850 mode 8 makes
+         * the stock HMI show its USB now-playing screen (HMI_AL TranslateAS FUN_00198ae4:
+         * 8 -> source 0x10, media). Only MM mode 0x6c (USB, FUN_0020d170 device 0) -> 8 is
+         * verified; other media modes are only logged.
+         */
+        if (m->src == 0xd0) {
+            if (m->data[0] == 0x6c) {
+                static const uint8_t usb_mode[2] = { 8, 0 };
+
+                v850fake_log(self, m, "media source 0x6c (USB) connected: pushing mode 8 to HMI_AL");
+                v850fake_send(s, self, V850FAKE_MOD_UNK12, V850FAKE_QNX_HMI_A, 0x55,
+                              usb_mode, sizeof(usb_mode));
+            } else {
+                v850fake_log(self, m, "media source 0x%02x connected: its V850 mode id is "
+                             "not decoded, no mode push to HMI_AL", m->data[0]);
+            }
+        }
         return true;
     case 0x44:
         cue_path.connected = false;
