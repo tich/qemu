@@ -174,6 +174,7 @@ system_ss.add(when: 'CONFIG_CCR', if_true: files(
   'omap3_sgx.c',
   'omap3_mcbsp.c',
   'omap3_usbotg.c',
+  'omap3_usbotg_cppi.c',
   'omap3_vpfe.c',
   'twl4030.c',
   'tps6507x_adc.c',
