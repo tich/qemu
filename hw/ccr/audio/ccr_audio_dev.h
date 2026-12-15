@@ -16,6 +16,13 @@
  * WRITE takes what fits and returns the count (0 when full: sleep a few ms
  * and retry the rest); DRAIN returns how many bytes are still queued (poll
  * until 0). All fields little-endian.
+ *
+ * Ownership: set `client` to the caller's pid on every command; a stream only
+ * accepts commands from the client that opened it. A stream whose queue is
+ * empty and that has seen no command for 30 s of guest time is closed by the
+ * device (its owner is presumed dead without CLOSE); its next command then
+ * fails with CCR_AUDIO_ST_EXEC_FAIL, and an owner that was merely idle opens
+ * a new stream.
  */
 #ifndef HW_CCR_AUDIO_DEV_H
 #define HW_CCR_AUDIO_DEV_H
