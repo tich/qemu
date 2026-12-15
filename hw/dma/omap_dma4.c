@@ -30,6 +30,16 @@
  * handling, which is exact for the linear 1D transfers every consumer
  * in this tree actually performs.
  *
+ * Level-sensitive packet sync (2026-12-14, LOG (121)): request lines
+ * registered with omap3_sdma_set_level_sync() (the McBSPs) are serviced
+ * the way TRM 9.4.13 describes -- one packet per service, repeated while
+ * the peripheral holds the line high, across frame/block/link boundaries,
+ * and started at once when a channel is enabled with its line already
+ * high (omap3_sdma_run_level()). CCEN is exact for those channels. Other
+ * lines keep the pulse model below. Channel linking (CLNK_CTRL
+ * ENABLE_LNK) is implemented for every channel: at block end the linked
+ * channel is (re)enabled, which makes a self-link a circular ring.
+ *
  * CCR's sync number is 7 bits: DMA4_CCRi[4:0] SYNCHRO_CONTROL plus
  * DMA4_CCRi[20:19] SYNCHRO_CONTROL_UPPER as bits 6:5 (TRM SPRUGR0C,
  * sDMA chapter: "SYNCHRO_CONTROL_UPPER ... Two MSBs"), i.e. sync numbers
@@ -200,8 +210,17 @@ typedef struct Omap3SDMAState {
     struct {
         hwaddr addr;
         DeviceState *target;
-    } fifo_map[40];
+    } fifo_map[64];
     int num_fifo;
+
+    /*
+     * Level-sensitive packet-sync lines (omap3_sdma_set_level_sync(),
+     * used by the McBSPs): the current level of every DRQ input, and
+     * which lines are serviced as real levels rather than pulses. See
+     * omap3_sdma_run_frame().
+     */
+    bool drq_level[96];
+    bool level_sync[96];
 
     Omap3SDMAChannel ch[SDMA_NUM_CHANNELS];
 } Omap3SDMAState;
@@ -226,6 +245,9 @@ static void omap3_sdma_update_irq(Omap3SDMAState *s, int group)
                  (s->irqstatus[group] & s->irqenable[group]) != 0);
 }
 
+static void omap3_sdma_channel_start(Omap3SDMAState *s, int num,
+                                     bool link_restart);
+
 static void omap3_sdma_complete(Omap3SDMAState *s, int num)
 {
     Omap3SDMAChannel *c = &s->ch[num];
@@ -233,6 +255,21 @@ static void omap3_sdma_complete(Omap3SDMAState *s, int num)
 
     c->csr |= CSR_BLOCK | CSR_FRAME | CSR_LAST;
     c->ccr &= ~CCR_ENABLE;
+    /*
+     * Channel linking (TRM sDMA "Chaining/linking", DMA4_CLNK_CTRLi:
+     * ENABLE_LNK bit 15, NEXTLCH_ID bits 4:0): at the end of the block
+     * the linked channel is enabled. A channel linked to itself is the
+     * standard circular ring -- what io-audio's deva-ctrl-omap35xx.so
+     * sets up for its McBSP PCM buffer (CLNK_CTRL = ch | 0x8000, LOG
+     * (121)); without this the audio DMA stopped after one pass over the
+     * buffer. The status bits just set stay visible to the IRQ handler.
+     */
+    if (c->clnk_ctrl & (1u << 15)) {
+        int next = c->clnk_ctrl & 0x1f;
+
+        s->ch[next].ccr |= CCR_ENABLE;
+        omap3_sdma_channel_start(s, next, true);
+    }
     if (c->cicr & (CICR_BLOCK_IE | CICR_FRAME_IE | CICR_LAST_IE)) {
         /*
          * Real TRM (7.3.3.1): DMA4_IRQSTATUS_Lj is updated for all four
@@ -291,6 +328,9 @@ static uint32_t omap3_sdma_fifo_read(DeviceState *fifo, hwaddr addr)
     if (object_dynamic_cast(OBJECT(fifo), TYPE_OMAP_MCSPI)) {
         return omap_mcspi_fifo_read(fifo, addr);
     }
+    if (object_dynamic_cast(OBJECT(fifo), TYPE_OMAP3_MCBSP)) {
+        return omap3_mcbsp_fifo_read(fifo, addr);
+    }
     return omap3_mmc_fifo_read(fifo);
 }
 
@@ -299,6 +339,8 @@ static void omap3_sdma_fifo_write(DeviceState *fifo, hwaddr addr,
 {
     if (object_dynamic_cast(OBJECT(fifo), TYPE_OMAP_MCSPI)) {
         omap_mcspi_fifo_write(fifo, addr, value);
+    } else if (object_dynamic_cast(OBJECT(fifo), TYPE_OMAP3_MCBSP)) {
+        omap3_mcbsp_fifo_write(fifo, addr, value);
     } else {
         omap3_mmc_fifo_write(fifo, value);
     }
@@ -500,7 +542,108 @@ static void omap3_sdma_run_frame(Omap3SDMAState *s, int num)
     c->servicing = false;
 }
 
-static void omap3_sdma_channel_start(Omap3SDMAState *s, int num)
+static bool omap3_sdma_packet_mode(const Omap3SDMAChannel *c)
+{
+    return (c->ccr & CCR_FS) && (c->ccr & CCR_BS);
+}
+
+static bool omap3_sdma_is_level(Omap3SDMAState *s, const Omap3SDMAChannel *c)
+{
+    int sync = omap3_sdma_channel_sync(c);
+
+    return sync > 0 && sync < ARRAY_SIZE(s->level_sync) &&
+           s->level_sync[sync] && omap3_sdma_packet_mode(c);
+}
+
+/*
+ * Packet synchronization on a level-sensitive request line
+ * (omap3_sdma_set_level_sync()): exactly what TRM 9.4.13 describes --
+ * each serviced request moves ONE packet (CDFI elements when destination
+ * synchronized, CSFI when source synchronized), and the channel keeps
+ * servicing for as long as the peripheral holds its request high. The
+ * peripheral lowers the line itself (synchronously, from inside the
+ * element writes below -- e.g. omap3_mcbsp_fifo_write() once its TX
+ * buffer's free space drops under XTHRESHOLD+1), which ends the loop.
+ * Unlike omap3_sdma_run_frame()'s packet branch (which moves a whole
+ * frame per pulse, a workaround the MMC path depends on), this never
+ * moves more than the peripheral asked for, so a peripheral buffer
+ * model (McBSP's 128/1280-word TX buffer) stays honest. Frame and
+ * block completion, frame IRQs and linking (circular rings) all happen
+ * inside the loop, so a held request runs straight across them.
+ */
+static void omap3_sdma_run_level(Omap3SDMAState *s, int num)
+{
+    Omap3SDMAChannel *c = &s->ch[num];
+    int sync = omap3_sdma_channel_sync(c);
+    unsigned guard = 0;
+
+    if (c->servicing) {
+        /* nested request (from our own element writes): the loop below
+         * re-reads the level after every packet */
+        return;
+    }
+    c->servicing = true;
+    while ((c->ccr & CCR_ENABLE) && s->drq_level[sync] &&
+           omap3_sdma_is_level(s, c)) {
+        unsigned elem_size = omap3_sdma_elem_size(c);
+        int src_amode = (c->ccr >> CCR_SRC_AMODE_SHIFT) & CCR_SRC_AMODE_MASK;
+        int dst_amode = (c->ccr >> CCR_DST_AMODE_SHIFT) & CCR_DST_AMODE_MASK;
+        uint32_t total = c->cen ? c->cen : 1;
+        uint32_t packet = (c->ccr & CCR_SEL_SRC_DST_SYNC)
+                          ? (c->csfi & 0xffff) : (c->cdfi & 0xffff);
+        uint32_t n, i;
+
+        if (++guard > 65536) {
+            /* the peripheral never lowered its request: a mis-programmed
+             * channel (e.g. a destination that isn't the peripheral) */
+            qemu_log_mask(LOG_GUEST_ERROR, "omap3_sdma: channel %d: sync %d "
+                          "request still high after 65536 packets, giving up "
+                          "for now\n", num, sync);
+            break;
+        }
+        if (!packet) {
+            packet = total;
+        }
+        n = MIN(packet, total - c->elements_done);
+        for (i = 0; i < n; i++) {
+            uint8_t buf[4] = {0};
+
+            omap3_sdma_elem_read(s, c->cur_ssa, buf, elem_size);
+            omap3_sdma_elem_write(s, c->cur_dsa, buf, elem_size);
+            c->cur_ssa = omap3_sdma_step_addr(c->cur_ssa, src_amode, elem_size,
+                                              (int16_t)c->csei, false, 0);
+            c->cur_dsa = omap3_sdma_step_addr(c->cur_dsa, dst_amode, elem_size,
+                                              (int16_t)c->cdei, false, 0);
+        }
+        c->elements_done += n;
+        if (c->elements_done < total) {
+            continue;
+        }
+        c->elements_done = 0;
+        if (c->frames_left > 0) {
+            c->frames_left--;
+        }
+        if (c->frames_left == 0) {
+            omap3_sdma_complete(s, num);    /* may re-arm it (self-link) */
+        } else {
+            c->csr |= CSR_FRAME;
+            if (c->cicr & CICR_FRAME_IE) {
+                int group;
+
+                /* all four IRQSTATUS_Lj, gated by each line's own enable
+                 * (TRM 7.3.3.1), same as omap3_sdma_complete() */
+                for (group = 0; group < 4; group++) {
+                    s->irqstatus[group] |= (1 << num);
+                    omap3_sdma_update_irq(s, group);
+                }
+            }
+        }
+    }
+    c->servicing = false;
+}
+
+static void omap3_sdma_channel_start(Omap3SDMAState *s, int num,
+                                     bool link_restart)
 {
     Omap3SDMAChannel *c = &s->ch[num];
 
@@ -508,13 +651,22 @@ static void omap3_sdma_channel_start(Omap3SDMAState *s, int num)
     c->cur_dsa = c->cdsa;
     c->frames_left = c->cfn ? c->cfn : 1;
     c->elements_done = 0;
-    c->csr = 0;
+    if (!link_restart) {
+        /* a link restart keeps the finished block's status bits for the
+         * IRQ handler (see omap3_sdma_complete()) */
+        c->csr = 0;
+    }
 
     if (omap3_sdma_channel_sync(c) == 0) {
         /* No peripheral sync: run the whole transfer immediately. */
         while (c->frames_left > 0 && (c->ccr & CCR_ENABLE)) {
             omap3_sdma_run_frame(s, num);
         }
+    } else if (omap3_sdma_is_level(s, c) &&
+               s->drq_level[omap3_sdma_channel_sync(c)]) {
+        /* the peripheral is already requesting: a level is serviced as
+         * soon as the channel is enabled, not only on the next edge */
+        omap3_sdma_run_level(s, num);
     }
     /* Otherwise wait for DRQ pulses, handled by omap3_sdma_drq_handler(). */
 }
@@ -524,6 +676,9 @@ static void omap3_sdma_drq_handler(void *opaque, int line, int level)
     Omap3SDMAState *s = opaque;
     int ch;
 
+    if (line >= 0 && line < ARRAY_SIZE(s->drq_level)) {
+        s->drq_level[line] = level;
+    }
     if (!level) {
         return;
     }
@@ -552,7 +707,11 @@ static void omap3_sdma_drq_handler(void *opaque, int line, int level)
         Omap3SDMAChannel *c = &s->ch[ch];
 
         if ((c->ccr & CCR_ENABLE) && omap3_sdma_channel_sync(c) == line) {
-            omap3_sdma_run_frame(s, ch);
+            if (omap3_sdma_is_level(s, c)) {
+                omap3_sdma_run_level(s, ch);
+            } else {
+                omap3_sdma_run_frame(s, ch);
+            }
         }
     }
 }
@@ -577,7 +736,16 @@ static uint64_t omap3_sdma_chan_read(Omap3SDMAState *s, int ch, hwaddr off)
     case 0x30: return c->cdfi;
     case 0x34: return c->cur_ssa;   /* CSAC */
     case 0x38: return c->cur_dsa;   /* CDAC */
-    case 0x3c: return c->cen - (c->frames_left ? 1 : 0); /* CCEN, approx */
+    case 0x3c:                      /* CCEN */
+        if (omap3_sdma_is_level(s, c)) {
+            /* elements moved so far in the current frame: exact for the
+             * level-serviced packet channels (io-audio's
+             * omap35xx_position() reads it for the PCM position inside the
+             * fragment). Not for the pulse-driven ones: MLO's QNX001 copy
+             * hung with it (LOG (121)), it keeps the old approximation. */
+            return c->elements_done;
+        }
+        return c->cen - (c->frames_left ? 1 : 0); /* approx */
     case 0x40: return c->cfn - c->frames_left;           /* CCFN, approx */
     case 0x44: return c->color;
     default:
@@ -597,7 +765,7 @@ static void omap3_sdma_chan_write(Omap3SDMAState *s, int ch, hwaddr off,
         bool was_enabled = c->ccr & CCR_ENABLE;
         c->ccr = value & CCR_MASK;
         if (!was_enabled && (c->ccr & CCR_ENABLE)) {
-            omap3_sdma_channel_start(s, ch);
+            omap3_sdma_channel_start(s, ch, false);
         }
         break;
     }
@@ -724,6 +892,7 @@ static void omap3_sdma_reset(DeviceState *dev)
     memset(s->ch, 0, sizeof(s->ch));
     memset(s->irqstatus, 0, sizeof(s->irqstatus));
     memset(s->irqenable, 0, sizeof(s->irqenable));
+    /* drq_level is the peripherals' line state, not ours: kept */
     s->sysconfig = 0;
     s->gcr = 0x00010001;
     for (i = 0; i < 4; i++) {
@@ -795,4 +964,14 @@ void omap3_sdma_register_fifo(DeviceState *dma, hwaddr addr,
     s->fifo_map[s->num_fifo].addr = addr;
     s->fifo_map[s->num_fifo].target = target;
     s->num_fifo++;
+}
+
+void omap3_sdma_set_level_sync(DeviceState *dma, int sync)
+{
+    Omap3SDMAState *s = OMAP3_SDMA(dma);
+
+    if (sync <= 0 || sync >= ARRAY_SIZE(s->level_sync)) {
+        hw_error("%s: sync number %d out of range", __func__, sync);
+    }
+    s->level_sync[sync] = true;
 }

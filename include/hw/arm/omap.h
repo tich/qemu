@@ -225,6 +225,22 @@ void omap3_cpu_set_mvbar(struct omap_mpu_state_s *s, uint32_t mvbar);
 qemu_irq omap3_sdma_drq(DeviceState *dma, int sync);
 void omap3_sdma_register_fifo(DeviceState *dma, hwaddr addr,
                               DeviceState *target);
+/*
+ * Mark DRQ line `sync` as a real level-sensitive request in packet
+ * synchronization mode (TRM 9.4.13): one packet per serviced request,
+ * the channel keeps servicing for as long as the line stays high (also
+ * across frame/link boundaries), and enabling a channel whose line is
+ * already high starts it at once. Opt-in per line (hw/misc/omap3_mcbsp.c);
+ * MMC/McSPI keep the older pulse-driven behaviour they were tuned against.
+ */
+void omap3_sdma_set_level_sync(DeviceState *dma, int sync);
+
+/* hw/misc/omap3_mcbsp.c: direct DRR/DXR accessors for omap3_sdma's use,
+ * and the board-level wiring a McBSP cannot see in its own registers. */
+uint32_t omap3_mcbsp_fifo_read(DeviceState *dev, hwaddr addr);
+void omap3_mcbsp_fifo_write(DeviceState *dev, hwaddr addr, uint32_t value);
+void omap3_mcbsp_set_board(DeviceState *dev, const char *audiodev,
+                           uint32_t clks_hz, uint32_t ext_fs_hz);
 
 /* hw/sd/omap3_mmc.c: direct FIFO accessors for omap3_sdma's use. */
 uint32_t omap3_mmc_fifo_read(DeviceState *dev);

@@ -4567,6 +4567,9 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
 
             s->mcbsp[i] = qdev_new(TYPE_OMAP3_MCBSP);
             s->mcbsp[i]->id = g_strdup_printf("mcbsp%d", i + 1);
+            /* TRM 18: McBSP2 has the 1280-word audio buffer, the rest 128 */
+            qdev_prop_set_uint32(s->mcbsp[i], "buffer-words",
+                                 i == 1 ? 1280 : 128);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(s->mcbsp[i]), &error_fatal);
             mcbsp_sbd = SYS_BUS_DEVICE(s->mcbsp[i]);
             sysbus_connect_irq(mcbsp_sbd, 0,
@@ -4576,6 +4579,16 @@ struct omap_mpu_state_s *omap3_mpu_init(MemoryRegion *sysmem,
             sysbus_connect_irq(mcbsp_sbd, 2,
                                omap3_sdma_drq(s->sdma, mcbsp_rx_sync[i]));
             sysbus_mmio_map(mcbsp_sbd, 0, mcbsp_base[i]);
+            /* McBSP DMA requests are buffer-threshold LEVELS serviced one
+             * packet at a time (TRM 18.5.1.3 + sDMA 9.4.13), and DRR/DXR
+             * are reached by direct call (no MMIO re-entrancy when the
+             * request is raised from inside a McBSP register write). */
+            omap3_sdma_set_level_sync(s->sdma, mcbsp_tx_sync[i]);
+            omap3_sdma_set_level_sync(s->sdma, mcbsp_rx_sync[i]);
+            omap3_sdma_register_fifo(s->sdma, mcbsp_base[i] + 0x00,
+                                     s->mcbsp[i]);
+            omap3_sdma_register_fifo(s->sdma, mcbsp_base[i] + 0x08,
+                                     s->mcbsp[i]);
         }
     }
 

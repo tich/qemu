@@ -479,6 +479,28 @@ static void ccr_init(MachineState *machine)
     }
 
     /*
+     * LLE audio: the five McBSPs play what io-audio DMAs into them through
+     * the same host backend as ccr-audio (QEMU mixes the voices). Board
+     * wiring the McBSP registers cannot show (hw/misc/omap3_mcbsp.c):
+     * - the sample-rate generator's mcbsp_clks input is 12.288 MHz: the
+     *   constant deva-ctrl-omap35xx.so divides (0xbb8000) when it programs
+     *   CLKGDV for the frame-master instances;
+     * - McBSP2 and McBSP3 are frame slaves (sys_manager.conf `clk_mode=0`)
+     *   clocked by the external master at 44.1 kHz (`rate=44100`); the
+     *   frame masters (McBSP1 48 kHz, McBSP4 8-48 kHz, McBSP5 16 kHz) have
+     *   their rate decoded from their own SRGR registers instead.
+     */
+    {
+        static const uint32_t ext_fs_hz[5] = { 0, 44100, 44100, 0, 0 };
+        int i;
+
+        for (i = 0; i < 5; i++) {
+            omap3_mcbsp_set_board(s->cpu->mcbsp[i], machine->audiodev,
+                                  12288000, ext_fs_hz[i]);
+        }
+    }
+
+    /*
      * Optional paravirtual host-directory export (hw/ccr/hostfs/
      * hostfs_dev.h), only when -M ccr,hostfs=<dir> is given. Not real
      * CCR hardware: the guest needs ccr-dev's guest/hostfs resource
