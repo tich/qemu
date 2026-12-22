@@ -1967,6 +1967,20 @@ static const struct V850FakeCalSystemData v850fake_cal_system_data = {
     .gracenotes_disable = 1,                   /* no Gracenote DB in the emulation */
     .enable_tx_gps_geographical_position = 1,
     .enable_tx_gps_elevation_heading = 1,
+    /* HMI_AL's Update_HMIProxy_Cals forwards both of these to DP with the
+     * real calibration value:
+     *   FUN_0011e3b0(0x501=ENABLE_XM_DATA_SERVICES, &v) -> WriteDPValue(0x1c0001e8, v)
+     *   FUN_0011e3b0(0x506=XM_MOVIES,               &v) -> WriteDPValue(0x52000035, v)
+     * Unlike the sibling XM_STOCKS (0x503) / XM_SPORTS (0x504) calls in the
+     * same function, which discard the value actually read and always write
+     * a hardcoded DP of 0 -- those two can never be turned on via CAL,
+     * regardless of value; XM_MOVIES has no such override. */
+    .enable_xm_data_services = 1,
+    .xm_movies = 1,
+    /* XM_FUEL (0x502): like XM_MOVIES (and unlike XM_STOCKS/XM_SPORTS
+     * above), Update_HMIProxy_Cals forwards its real read value to DP
+     * (WriteDPValue(0x5200002a, v)) rather than a hardcoded 0. */
+    .xm_fuel = 1,
 };
 
 static const struct V850FakeCalBrandData v850fake_cal_brand_data = {

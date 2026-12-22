@@ -397,9 +397,25 @@ static void ccr_init(MachineState *machine)
      * does and doesn't model.
      */
     Chardev *p17fake_chr = p17fake_chr_new("p17fake-uart4");
+
+    /*
+     * UART3 (= QNX's "/dev/ser1", confirmed via sys_manager.conf's
+     * devc-seromap entries: the first devc-seromap started, matching
+     * both the base address 0x49020000 against the real TRM and
+     * SS_XM_DataService's own "XM_UART3_Initialize" function setting
+     * 115200 baud) is SS_XM_DataService's link to the real SXM tuner
+     * module. With nothing real on the other end, SS_XM_DataService can
+     * never leave its "Unavailable" state, which gates the Movies/Fuel
+     * (and presumably Stocks/Sports/WeatherF) home tiles regardless of
+     * any CAL value. This project doesn't need a real or fake SXM tuner
+     * peer, so serial_hd(2) stays plain: it is also the port
+     * vm/ccrvm.py's "ser1 console" uses as the primary way of observing
+     * and driving the guest.
+     */
+    Chardev *uart3_chr = serial_hd(2);
     s->cpu = omap3_mpu_init(sysmem, omap3430,
                             ccr_sdram_size(CCR_MACHINE(machine)),
-                            serial_hd(0), serial_hd(1), serial_hd(2),
+                            serial_hd(0), serial_hd(1), uart3_chr,
                             p17fake_chr);
 
     /*

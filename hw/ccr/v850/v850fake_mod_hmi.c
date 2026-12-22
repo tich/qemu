@@ -196,6 +196,16 @@ static void hmi_queue_l3_burst(void)
             r[0] = 1;
             r[3] = recs[i].type;
             r[4] = recs[i].body;
+            if (recs[i].type == 1) {
+                /*
+                 * f1b[1] (v850fake_vocab.h's HandleConfigStatusMessage
+                 * comment: "DP 0x1c00013b") gates the XM-data-services home
+                 * tiles (Movies/Fuel/...). Every other byte here is memset
+                 * to 0 above; set this one so HMI_AL sees it. offsetof(),
+                 * not a hand-counted byte index, to avoid an off-by-N error.
+                 */
+                r[3 + offsetof(struct V850FakeInConfigRecord1, f1b) + 1] = 1;
+            }
             hmi_script_add(V850FAKE_MOD_UNKE2, V850FAKE_QNX_HMI_A, V850FAKE_IN_UNKE2_OP07,
                            r, recs[i].len);
         }
