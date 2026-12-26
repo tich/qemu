@@ -392,6 +392,11 @@ int gles_host_exec(uint32_t client, uint32_t op, const uint32_t *a, unsigned na,
                  gh_f(a[2]), gh_f(a[3]));
         glClearColor(gh_f(a[0]), gh_f(a[1]), gh_f(a[2]), gh_f(a[3]));
         break;
+    case GLH_VERTEX_ATTRIB4F:
+        GH_TRACE("client 0x%x: glVertexAttrib4f %u %g %g %g %g\n", client, a[0],
+                 gh_f(a[1]), gh_f(a[2]), gh_f(a[3]), gh_f(a[4]));
+        glVertexAttrib4f(a[0], gh_f(a[1]), gh_f(a[2]), gh_f(a[3]), gh_f(a[4]));
+        break;
     case GLH_CLEAR:
         GH_TRACE("client 0x%x: glClear mask 0x%x\n", client, a[0]);
         glClear(a[0]);

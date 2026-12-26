@@ -100,6 +100,9 @@ enum GlhOp {
                          * others (a GL client's own guest window buffer stays empty: it
                          * renders on the host).  Forgotten on GLH_DISCONNECT.  Appended at
                          * the end for the same ABI reason as GLH_DISCONNECT. */
+    GLH_VERTEX_ATTRIB4F,/* a0=index a1..a4 = x,y,z,w (float bits): set the constant
+                         * "current value" of a disabled generic vertex attribute.
+                         * Appended at the end for the same ABI reason as GLH_DISCONNECT. */
 };
 
 /* Header of one client-memory vertex attribute record inside a draw blob.
